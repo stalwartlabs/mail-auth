@@ -87,9 +87,61 @@ impl<T: SigningKey> DkimSigner<T, Ready> {
         )
     }
 
+    /// Computes the body hash (`bh=`) of a complete RFC 5322 message with this
+    /// signer's body canonicalization and hash algorithm.
+    ///
+    /// The result is the raw digest, not base64. Pass it to
+    /// [`sign_with_body_hash`](DkimSigner::sign_with_body_hash) to sign the
+    /// same message with several signers (for example a sender domain and a
+    /// feedback-loop domain) while canonicalizing and hashing the body only
+    /// once. The hash can be shared only between signers that use the same
+    /// body canonicalization and hash algorithm.
+    pub fn compute_body_hash(&self, message: &[u8]) -> crate::Result<Vec<u8>> {
+        let (_, _, _, canonical_body) = self.template.canonicalize(HeaderIterator::new(message));
+        Ok(self.key.hash(canonical_body).as_ref().to_vec())
+    }
+
+    /// Signs a complete RFC 5322 message using a body hash computed earlier
+    /// with [`compute_body_hash`](DkimSigner::compute_body_hash), skipping the
+    /// body canonicalization and hashing.
+    ///
+    /// Otherwise identical to [`sign`](DkimSigner::sign). The body hash is
+    /// not checked against the message: the caller must pass the hash of
+    /// this message's body, computed with the same body canonicalization and
+    /// hash algorithm as this signer, or the signature will not verify.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`sign`](DkimSigner::sign).
+    #[inline(always)]
+    pub fn sign_with_body_hash(
+        &self,
+        message: &[u8],
+        body_hash: &[u8],
+    ) -> crate::Result<Signature> {
+        self.sign_stream_inner(
+            HeaderIterator::new(message),
+            Some(body_hash),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        )
+    }
+
+    #[inline(always)]
     pub(crate) fn sign_stream<'x>(
         &self,
         message: impl HeaderStream<'x>,
+        now: u64,
+    ) -> crate::Result<Signature> {
+        self.sign_stream_inner(message, None, now)
+    }
+
+    fn sign_stream_inner<'x>(
+        &self,
+        message: impl HeaderStream<'x>,
+        body_hash: Option<&[u8]>,
         now: u64,
     ) -> crate::Result<Signature> {
         if !self.template.a.is_dkim1()
@@ -109,7 +161,10 @@ impl<T: SigningKey> DkimSigner<T, Ready> {
         }
 
         let mut signature = self.template.clone();
-        signature.bh = self.key.hash(canonical_body).as_ref().to_vec();
+        signature.bh = match body_hash {
+            Some(body_hash) => body_hash.to_vec(),
+            None => self.key.hash(canonical_body).as_ref().to_vec(),
+        };
         signature.t = now;
         signature.x = if signature.x > 0 {
             now.saturating_add(signature.x)
@@ -642,6 +697,138 @@ pub(crate) mod test {
                 .unwrap(),
             message,
             Ok(()),
+        )
+        .await;
+    }
+
+    fn load_rsa_key() -> RsaKey<Sha256> {
+        RsaKey::<Sha256>::from_key_der(PrivateKeyDer::Pkcs1(
+            PrivatePkcs1KeyDer::from_pem_slice(RSA_PRIVATE_KEY.as_bytes()).unwrap(),
+        ))
+        .unwrap()
+    }
+
+    fn load_ed25519_key() -> Ed25519Key {
+        Ed25519Key::from_seed_and_public_key(
+            &base64::LENIENT.decode(ED25519_PRIVATE_KEY).unwrap(),
+            &base64::LENIENT
+                .decode(ED25519_PUBLIC_KEY.rsplit_once("p=").unwrap().1)
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn dkim_sign_with_body_hash_matches_sign() {
+        let message = concat!(
+            "From: hello@stalw.art\r\n",
+            "To: dkim@stalw.art\r\n",
+            "Subject: Testing  DKIM!\r\n\r\n",
+            "Here goes  the test \r\n",
+            "\r\n\r\n"
+        )
+        .as_bytes();
+
+        for cb in [Canonicalization::Relaxed, Canonicalization::Simple] {
+            for body_length in [false, true] {
+                let rsa = DkimSigner::from_key(load_rsa_key())
+                    .domain("stalw.art")
+                    .selector("default")
+                    .headers(["From", "To", "Subject"])
+                    .body_canonicalization(cb)
+                    .body_length(body_length)
+                    .expiration(Duration::from_secs(60));
+                let ed = DkimSigner::from_key(load_ed25519_key())
+                    .domain("stalw.art")
+                    .selector("ed")
+                    .headers(["From", "To", "Subject"])
+                    .body_canonicalization(cb)
+                    .body_length(body_length);
+
+                let body_hash = rsa.compute_body_hash(message).unwrap();
+                assert_eq!(body_hash, ed.compute_body_hash(message).unwrap());
+
+                for (sign, prehashed) in [
+                    (
+                        rsa.sign_stream(HeaderIterator::new(message), 311923920),
+                        rsa.sign_stream_inner(
+                            HeaderIterator::new(message),
+                            Some(&body_hash),
+                            311923920,
+                        ),
+                    ),
+                    (
+                        ed.sign_stream(HeaderIterator::new(message), 311923920),
+                        ed.sign_stream_inner(
+                            HeaderIterator::new(message),
+                            Some(&body_hash),
+                            311923920,
+                        ),
+                    ),
+                ] {
+                    let sign = sign.unwrap();
+                    assert_eq!(sign.bh, body_hash, "{cb:?} l={body_length}");
+                    assert_eq!(
+                        sign.to_string(),
+                        prehashed.unwrap().to_string(),
+                        "{cb:?} l={body_length}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dkim_dual_sign_with_shared_body_hash_verifies() {
+        let message = concat!(
+            "From: bill@example.com\r\n",
+            "To: jdoe@example.com\r\n",
+            "Subject: TPS Report\r\n",
+            "\r\n",
+            "I'm going to need those TPS reports ASAP. ",
+            "So, if you could do that, that'd be great.\r\n"
+        );
+        let resolver = MessageAuthenticator::new_system_conf().unwrap();
+        let caches = DummyCaches::new()
+            .with_txt(
+                "default._domainkey.example.com.".to_string(),
+                DomainKey::parse(RSA_PUBLIC_KEY.as_bytes()).unwrap(),
+                Instant::now() + Duration::new(3600, 0),
+            )
+            .with_txt(
+                "ed._domainkey.example.com.".to_string(),
+                DomainKey::parse(ED25519_PUBLIC_KEY.as_bytes()).unwrap(),
+                Instant::now() + Duration::new(3600, 0),
+            );
+
+        let rsa = DkimSigner::from_key(load_rsa_key())
+            .domain("example.com")
+            .selector("default")
+            .headers(["From", "To", "Subject"]);
+        let ed = DkimSigner::from_key(load_ed25519_key())
+            .domain("example.com")
+            .selector("ed")
+            .headers(["From", "To", "Subject"]);
+
+        let body_hash = rsa.compute_body_hash(message.as_bytes()).unwrap();
+        for signature in [
+            rsa.sign_with_body_hash(message.as_bytes(), &body_hash)
+                .unwrap(),
+            ed.sign_with_body_hash(message.as_bytes(), &body_hash)
+                .unwrap(),
+        ] {
+            verify(&resolver, &caches, signature, message, Ok(())).await;
+        }
+
+        // A body hash that does not match the message fails verification.
+        let wrong_hash = rsa.compute_body_hash(b"\r\nanother body\r\n").unwrap();
+        verify(
+            &resolver,
+            &caches,
+            rsa.sign_with_body_hash(message.as_bytes(), &wrong_hash)
+                .unwrap(),
+            message,
+            Err(super::Error::Dkim(crate::dkim::DkimError::BodyHashMismatch)),
         )
         .await;
     }

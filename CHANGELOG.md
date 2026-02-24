@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file. This projec
 
 ## [0.17.0] - Unreleased
 
+### Added
+- DKIM: `DkimSigner::compute_body_hash` returns a message's body hash, and `DkimSigner::sign_with_body_hash` signs with a body hash computed earlier, so a message signed by several signers (for example a sender domain and a feedback-loop domain) has its body canonicalized and hashed once.
+
 ### Changed
 - DKIM and ARC: `rsa-sha1` signatures are rejected as RFC 8301 requires: `DKIM-Signature`, `ARC-Message-Signature` and `ARC-Seal` headers using it fail to parse with `DkimError::UnsupportedAlgorithm`, so `verify_dkim` reports them as `neutral` and `verify_arc` fails the chain. Thanks to UCSB PLSE for reporting.
 - DKIM: new `DkimError::FromNotSigned`. `DkimError` is not `#[non_exhaustive]`, so exhaustive matches on it need the new variant.
