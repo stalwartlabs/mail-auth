@@ -621,8 +621,8 @@ impl<'x> AuthenticatedMessage<'x> {
     /// [`errors`](Self::errors) as [`Error::Dkim`] and
     /// [`has_dkim_errors`](Self::has_dkim_errors) becomes `true`, so
     /// `verify_dkim` reports each rejected signature as `neutral` with that
-    /// error. Use it to apply a local policy, such as rejecting `rsa-sha1`
-    /// signatures, before verification.
+    /// error. Use it to apply a local policy, such as rejecting RSA keys
+    /// shorter than 1024 bits, before verification.
     pub fn retain_dkim_signatures(
         &mut self,
         mut accept: impl FnMut(&dkim::Signature) -> Result<(), dkim::DkimError>,

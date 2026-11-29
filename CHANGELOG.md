@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.17.0] - Unreleased
+
+### Changed
+- DKIM and ARC: `rsa-sha1` signatures are rejected as RFC 8301 requires: `DKIM-Signature`, `ARC-Message-Signature` and `ARC-Seal` headers using it fail to parse with `DkimError::UnsupportedAlgorithm`, so `verify_dkim` reports them as `neutral` and `verify_arc` fails the chain. Thanks to UCSB PLSE for reporting.
+- DKIM: new `DkimError::FromNotSigned`. `DkimError` is not `#[non_exhaustive]`, so exhaustive matches on it need the new variant.
+
+### Fixed
+- DKIM: a `DKIM-Signature` whose `h=` does not list `From` is rejected with `DkimError::FromNotSigned`, and one without `v=` with `Error::MissingParameters` (RFC 6376 Section 6.1.1); before, a signature not covering `From` verified after the `From` header was replaced. Thanks to UCSB PLSE for reporting.
+- DKIM, ARC and DMARC: a tag repeated in a `DKIM-Signature`, `ARC-Message-Signature` or `ARC-Seal` header, or in a DKIM key, DKIM report, ATPS or DMARC record, invalidates it with `Error::Parse` (RFC 6376 Section 3.2) instead of the last value replacing the earlier ones. Thanks to UCSB PLSE for reporting.
+
 ## [0.16.1] - 2026-11-28
 
 ### Fixed

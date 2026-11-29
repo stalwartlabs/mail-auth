@@ -24,11 +24,12 @@ impl Signature {
     /// present and outside 1 to 50 (a missing `i=` parses as 0 and is
     /// rejected by `verify_arc`), [`Error::Base64`] when `b=` or `bh=` is not valid
     /// base64, [`Error::MissingParameters`] when `d=`, `s=`, `b=`, `bh=` or
-    /// `h=` is missing, and [`Error::Dkim`] with
+    /// `h=` is missing, [`Error::Parse`] when a tag name occurs more than
+    /// once, and [`Error::Dkim`] with
     /// [`DkimError::UnsupportedAlgorithm`](crate::dkim::DkimError::UnsupportedAlgorithm)
     /// or
     /// [`DkimError::UnsupportedCanonicalization`](crate::dkim::DkimError::UnsupportedCanonicalization)
-    /// for an unknown `a=` or `c=` value.
+    /// for an unknown `a=` or `c=` value (`rsa-sha1` included, RFC 8301).
     #[allow(clippy::while_let_on_iterator)]
     pub fn parse(header: &'_ [u8]) -> crate::Result<Self> {
         let mut signature = Signature {
@@ -47,8 +48,12 @@ impl Signature {
             cb: Canonicalization::Simple,
         };
         let mut header = header.iter();
+        let mut seen = TagSet::default();
 
         while let Some(key) = header.key() {
+            if !seen.insert(key) {
+                return Err(Error::Parse);
+            }
             match key {
                 I => {
                     signature.i = header.number().unwrap_or(0) as u32;
@@ -100,9 +105,10 @@ impl Seal {
     /// missing or not `none`, `fail` or `pass`, and [`ArcError::HasHeaderTag`]
     /// when an `h=` tag is present; [`Error::Base64`] when `b=` is not valid
     /// base64, [`Error::MissingParameters`] when `d=`, `s=` or `b=` is
-    /// missing, and [`Error::Dkim`] with
+    /// missing, [`Error::Parse`] when a tag name occurs more than once, and
+    /// [`Error::Dkim`] with
     /// [`DkimError::UnsupportedAlgorithm`](crate::dkim::DkimError::UnsupportedAlgorithm)
-    /// for an unknown `a=` value.
+    /// for an unknown `a=` value (`rsa-sha1` included, RFC 8301).
     #[allow(clippy::while_let_on_iterator)]
     pub fn parse(header: &'_ [u8]) -> crate::Result<Self> {
         let mut seal = Seal {
@@ -116,8 +122,12 @@ impl Seal {
         };
         let mut header = header.iter();
         let mut cv = None;
+        let mut seen = TagSet::default();
 
         while let Some(key) = header.key() {
+            if !seen.insert(key) {
+                return Err(Error::Parse);
+            }
             match key {
                 I => {
                     seal.i = header.number().unwrap_or(0) as u32;
@@ -192,5 +202,31 @@ impl ArcAuthResults {
         } else {
             Err(Error::Arc(ArcError::InvalidInstance(results.i)))
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::{Seal, Signature};
+    use crate::Error;
+
+    #[test]
+    fn arc_rejects_rsa_sha1_and_duplicate_tags() {
+        // RFC 8301 rsa-sha1 and RFC 6376 3.2 duplicate tags in ARC-Message-Signature and ARC-Seal
+        for header in [
+            "i=1; a=rsa-sha1; d=example.org; s=sel; h=from; bh=MTIz; b=dzdV",
+            "i=1; a=rsa-sha256; d=example.org; s=sel; h=from; h=subject; bh=MTIz; b=dzdV",
+        ] {
+            assert!(Signature::parse(header.as_bytes()).is_err(), "{header:?}");
+        }
+        assert!(
+            Signature::parse(b"i=1; a=rsa-sha256; d=example.org; s=sel; h=from; bh=MTIz; b=dzdV")
+                .is_ok()
+        );
+        assert_eq!(
+            Seal::parse(b"i=1; a=rsa-sha256; cv=none; cv=pass; d=example.org; s=sel; b=dzdV"),
+            Err(Error::Parse)
+        );
+        assert!(Seal::parse(b"i=1; a=rsa-sha1; cv=none; d=example.org; s=sel; b=dzdV").is_err());
     }
 }

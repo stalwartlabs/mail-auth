@@ -254,6 +254,7 @@ impl MessageAuthenticator {
                             | Error::Dkim(DkimError::UnsupportedAlgorithm)
                             | Error::Dkim(DkimError::UnsupportedCanonicalization)
                             | Error::Dkim(DkimError::UnsupportedKeyType)
+                            | Error::Dkim(DkimError::FromNotSigned)
                             | Error::Crypto(CryptoError::IncompatibleAlgorithms) => {
                                 (record.rr & RR_SIGNATURE) != 0
                             }

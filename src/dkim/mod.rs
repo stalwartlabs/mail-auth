@@ -74,7 +74,8 @@ pub enum DkimError {
     /// The `v=` tag of the signature is not `1` (RFC 6376, Section 3.5).
     UnsupportedVersion,
     /// The `a=` tag names an algorithm this crate does not implement
-    /// (supported: `rsa-sha256`, `rsa-sha1` and `ed25519-sha256`).
+    /// (supported: `rsa-sha256` and `ed25519-sha256`), or `rsa-sha1`, which
+    /// RFC 8301 forbids for verifying.
     UnsupportedAlgorithm,
     /// The `c=` tag names an unknown canonicalization algorithm.
     UnsupportedCanonicalization,
@@ -97,6 +98,9 @@ pub enum DkimError {
     /// An `l=` body length tag was present and strict parsing ignores such
     /// signatures, since content can be appended after the signed length.
     BodyLengthTag,
+    /// The `h=` tag does not list the `From` header field (RFC 6376,
+    /// Section 6.1.1).
+    FromNotSigned,
 }
 
 impl std::fmt::Display for DkimError {
@@ -119,6 +123,7 @@ impl std::fmt::Display for DkimError {
             }
             DkimError::SignatureExpired => write!(f, "Signature expired"),
             DkimError::BodyLengthTag => write!(f, "Insecure 'l=' tag found in Signature"),
+            DkimError::FromNotSigned => write!(f, "From header field is not signed"),
         }
     }
 }

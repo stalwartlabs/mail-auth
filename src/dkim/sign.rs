@@ -453,6 +453,28 @@ pub(crate) mod test {
         )
         .await;
 
+        dbg!("Test ED25519-SHA256 without From in h= and a forged From");
+        let pk_ed_unsigned_from = Ed25519Key::from_seed_and_public_key(
+            &base64::LENIENT.decode(ED25519_PRIVATE_KEY).unwrap(),
+            &base64::LENIENT
+                .decode(ED25519_PUBLIC_KEY.rsplit_once("p=").unwrap().1)
+                .unwrap(),
+        )
+        .unwrap();
+        verify(
+            &resolver,
+            &caches,
+            DkimSigner::from_key(pk_ed_unsigned_from)
+                .domain("example.com")
+                .selector("ed")
+                .headers(["Subject"])
+                .sign(message.as_bytes())
+                .unwrap(),
+            &message.replace("From: bill@", "From: ceo@"),
+            Err(super::Error::Dkim(crate::dkim::DkimError::FromNotSigned)),
+        )
+        .await;
+
         let message_whitespace = concat!(
             "From: bill@example.com\r\n",
             "To: jdoe@example.com\r\n",

@@ -8,7 +8,8 @@
 //!
 //! Implements the signature algorithms used by DKIM (RFC 6376 Section 3.3),
 //! ARC (RFC 8617) and DKIM2 (draft-ietf-dkim-dkim2-spec): `rsa-sha256`,
-//! `rsa-sha1` (verification only; deprecated by RFC 8301), `ed25519-sha256`
+//! `rsa-sha1` (key level verification only; the DKIM and ARC verifiers
+//! reject it, as RFC 8301 requires), `ed25519-sha256`
 //! (RFC 8463, built on the EdDSA scheme of RFC 8032) and, for DKIM2 only,
 //! the post-quantum `mldsa44` ("pure" ML-DSA-44, FIPS 204).
 //!
@@ -276,8 +277,8 @@ pub trait HashImpl {
 }
 
 /// The SHA-1 hash function, used by the `rsa-sha1` algorithm (RFC 6376
-/// Section 3.3.1). Deprecated by RFC 8301; kept for verifying legacy
-/// signatures.
+/// Section 3.3.1), which RFC 8301 forbids, and by the RFC 6541 `atpsh=sha1`
+/// query name hash.
 #[derive(Clone, Copy)]
 pub struct Sha1;
 
@@ -408,8 +409,10 @@ impl std::fmt::Debug for HashOutput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
 pub enum Algorithm {
-    /// `rsa-sha1` (RFC 6376 Section 3.3.1). This crate only verifies it;
-    /// RFC 8301 deprecates it for both signing and verifying.
+    /// `rsa-sha1` (RFC 6376 Section 3.3.1). RFC 8301 forbids it for both
+    /// signing and verifying: this crate never signs with it, and the
+    /// `DKIM-Signature`, `ARC-Seal` and `ARC-Message-Signature` parsers
+    /// reject it.
     RsaSha1,
     /// `rsa-sha256` (RFC 6376 Section 3.3.2). This is the default.
     #[default]

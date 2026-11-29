@@ -18,7 +18,7 @@ Features:
   - Authentic `From` checks, including subdomain signing governed by the Domain Policy Record, full and provisional (§13.2) verification, and a signer that only extends Fully Verified DKIM2 Messages.
   - Verifiable delivery status notification (DSN) authentication.
 - **DomainKeys Identified Mail v1 (DKIMv1)**:
-  - ED25519-SHA256 (Edwards-Curve Digital Signature Algorithm), RSA-SHA256 and RSA-SHA1 signing and verification.
+  - ED25519-SHA256 (Edwards-Curve Digital Signature Algorithm) and RSA-SHA256 signing and verification; RSA-SHA1 signatures are rejected as RFC 8301 requires.
   - DKIM Authorized Third-Party Signatures.
   - DKIM failure reporting records (RFC 6651).
   - Key-pair generation for RSA, Ed25519 and the DKIM2 ML-DSA-44 algorithm (enabled by the `generate` feature).
@@ -28,7 +28,7 @@ Features:
 - **Domain-based Message Authentication, Reporting, and Conformance (DMARC)**:
   - Policy evaluation.
 - **Authenticated Received Chain (ARC)** (now [historic](https://datatracker.ietf.org/doc/draft-ietf-dmarc-arc-to-historic/)):
-  - ED25519-SHA256 (Edwards-Curve Digital Signature Algorithm), RSA-SHA256 and RSA-SHA1 chain verification.
+  - ED25519-SHA256 (Edwards-Curve Digital Signature Algorithm) and RSA-SHA256 chain verification.
   - ARC sealing.
 - **SMTP TLS Reporting**:
   - TLS-RPT policy record parsing.

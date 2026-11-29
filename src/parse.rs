@@ -7,9 +7,10 @@
 use crate::utf8::{into_string_lossy, to_str_lossy};
 use encodify::{base64, qp};
 use memchr::{memchr, memchr_iter, memchr2};
-use std::{borrow::Cow, slice::Iter};
+use std::{borrow::Cow, collections::HashSet, slice::Iter};
 
 const MAX_ITEMS: usize = 32;
+const INLINE_TAGS: usize = 16;
 
 pub(crate) const V: u64 = b'v' as u64;
 pub(crate) const A: u64 = b'a' as u64;
@@ -33,6 +34,41 @@ pub(crate) const Y: u64 = b'y' as u64;
 pub(crate) const Z: u64 = b'z' as u64;
 
 pub(crate) use crate::dns::TxtRecordParser;
+
+#[derive(Default)]
+pub(crate) struct TagSet {
+    inline: [u64; INLINE_TAGS],
+    len: usize,
+    spilled: Option<HashSet<u64>>,
+}
+
+impl TagSet {
+    pub(crate) fn insert(&mut self, key: u64) -> bool {
+        if key == u64::MAX {
+            return true;
+        }
+        if let Some(spilled) = &mut self.spilled {
+            return spilled.insert(key);
+        }
+        let (seen, free) = self
+            .inline
+            .split_at_mut_checked(self.len)
+            .unwrap_or_default();
+        if seen.contains(&key) {
+            return false;
+        }
+        if let Some(slot) = free.first_mut() {
+            *slot = key;
+            self.len += 1;
+        } else {
+            let mut spilled = HashSet::with_capacity(INLINE_TAGS * 2);
+            spilled.extend(self.inline);
+            spilled.insert(key);
+            self.spilled = Some(spilled);
+        }
+        true
+    }
+}
 
 pub(crate) fn is_dkim1_record(record: &[u8]) -> bool {
     leading_version_tag(record).is_none_or(is_dkim1_version)

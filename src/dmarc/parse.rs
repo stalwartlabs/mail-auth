@@ -8,7 +8,7 @@ use super::{Alignment, DmarcRecord, FailureOptions, Policy, Psd, Uri};
 use crate::DnsError;
 use crate::{
     Error,
-    parse::{N, T, TagParser, TxtRecordParser, V, Y},
+    parse::{N, T, TagParser, TagSet, TxtRecordParser, V, Y},
     utf8::to_str_lossy,
 };
 use encodify::hex::decode_pair;
@@ -37,7 +37,13 @@ impl TxtRecordParser for DmarcRecord {
             t: false,
         };
 
+        let mut seen = TagSet::default();
+        seen.insert(V);
+
         while let Some(key) = record.key() {
+            if !seen.insert(key) {
+                return Err(Error::Parse);
+            }
             match key {
                 ADKIM => {
                     dmarc.adkim = record.alignment()?;
@@ -354,6 +360,7 @@ const PSD: u64 = (b'p' as u64) | ((b's' as u64) << 8) | ((b'd' as u64) << 16);
 #[cfg(test)]
 mod test {
     use crate::{
+        Error,
         dmarc::{Alignment, DmarcRecord, FailureOptions, Policy, Psd, Uri},
         parse::TxtRecordParser,
     };
@@ -481,6 +488,22 @@ mod test {
                 DmarcRecord::parse(record.as_bytes())
                     .unwrap_or_else(|err| panic!("{record:?} : {err:?}")),
                 expected_result,
+                "{record}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_dmarc_duplicate_tags() {
+        // RFC 7489 6.3 with RFC 6376 3.2: a repeated tag invalidates the record
+        for record in [
+            "v=DMARC1; p=reject; p=none",
+            "v=DMARC1; p=reject; v=DMARC1",
+            "v=DMARC1; p=reject; sp=none; SP=none",
+        ] {
+            assert_eq!(
+                DmarcRecord::parse(record.as_bytes()).map(|_| ()),
+                Err(Error::Parse),
                 "{record}"
             );
         }

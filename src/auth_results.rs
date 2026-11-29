@@ -584,6 +584,7 @@ impl AsAuthResult for Error {
             Error::Dkim(DkimError::UnsupportedAlgorithm) => "unsupported algorithm",
             Error::Dkim(DkimError::UnsupportedCanonicalization) => "unsupported canonicalization",
             Error::Dkim(DkimError::UnsupportedKeyType) => "unsupported key type",
+            Error::Dkim(DkimError::FromNotSigned) => "from header not signed",
             Error::Crypto(CryptoError::FailedVerification) => "verification failed",
             Error::Crypto(CryptoError::IncompatibleAlgorithms) => {
                 "incompatible record/signature algorithms"
