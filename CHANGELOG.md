@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file. This project adheres to [Semantic Versioning](https://semver.org/).
 
-## [0.17.0] - Unreleased
+## [0.17.0] - 2026-12-03
 
 ### Added
 - DKIM: `DkimSigner::compute_body_hash` returns a message's body hash as a `BodyHash`, and `DkimSigner::sign_with_body_hash` signs with it, so a message signed by several signers (for example a sender domain and a feedback-loop domain) has its body canonicalized and hashed once. A `BodyHash` computed with another body canonicalization or hash algorithm is ignored and the body hashed again (#75).
