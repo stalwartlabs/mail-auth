@@ -25,7 +25,7 @@
 //! which returns one [`DkimOutput`] per signature.
 
 use crate::{
-    crypto::{Algorithm, HashAlgorithm, SigningKey},
+    crypto::{Algorithm, HashAlgorithm, HashOutput, SigningKey},
     signer::NeedDomain,
 };
 
@@ -186,6 +186,41 @@ impl<T: SigningKey, State> DkimSigner<T, State> {
     /// enabled; both are resolved when a message is signed.
     pub fn template(&self) -> &Signature {
         &self.template
+    }
+}
+
+/// The body hash (`bh=`) of a message, computed once with
+/// [`DkimSigner::compute_body_hash`] and reused by
+/// [`DkimSigner::sign_with_body_hash`] to sign the message with several
+/// signers.
+///
+/// Records the body canonicalization and hash algorithm it was computed with,
+/// so a signer configured differently never uses it.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct BodyHash {
+    canonicalization: Canonicalization,
+    algorithm: HashAlgorithm,
+    hash: HashOutput,
+}
+
+impl BodyHash {
+    /// Returns the raw digest, as encoded in base64 in the `bh=` tag.
+    pub fn as_bytes(&self) -> &[u8] {
+        self.hash.as_ref()
+    }
+
+    /// Returns the body canonicalization the hash was computed with.
+    pub fn canonicalization(&self) -> Canonicalization {
+        self.canonicalization
+    }
+
+    /// Returns the hash algorithm the hash was computed with.
+    pub fn algorithm(&self) -> HashAlgorithm {
+        self.algorithm
+    }
+
+    fn is_compatible(&self, template: &Signature) -> bool {
+        self.canonicalization == template.cb && self.algorithm == HashAlgorithm::from(template.a)
     }
 }
 

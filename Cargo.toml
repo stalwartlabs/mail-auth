@@ -78,6 +78,10 @@ harness = false
 name = "recipe"
 harness = false
 
+[[bench]]
+name = "sign"
+harness = false
+
 [[example]]
 name = "arc_seal"
 required-features = ["arc", "aws-lc-rs"]
