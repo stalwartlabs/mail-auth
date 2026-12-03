@@ -14,6 +14,7 @@ All notable changes to this project will be documented in this file. This projec
 ### Fixed
 - DKIM: a `DKIM-Signature` whose `h=` does not list `From` is rejected with `DkimError::FromNotSigned`, and one without `v=` with `Error::MissingParameters` (RFC 6376 Section 6.1.1); before, a signature not covering `From` verified after the `From` header was replaced. Thanks to UCSB PLSE for reporting.
 - DKIM2: the `dkim2` Authentication-Results comment for a `MailFromMismatch` or `RcptToMismatch` no longer includes the envelope address, so one header added to a message for several recipients does not show one recipient's address to the others. The error's `Display` still includes it.
+- SPF: cases of the RFC 7208 test suite: a malformed domain (empty label, domain literal, numeric top label) returns `none` instead of `permerror`; `%{l}` expands to `postmaster` for a sender without a local part; `%{p}` expands to a validated PTR name, without its trailing dot and preferring the domain or a subdomain of it, or to `unknown`, also in `exp=` text and `redirect=`; a `/` in an `a` or `mx` domain-spec is no longer read as a CIDR length; an IPv4-mapped IPv6 client is checked as IPv4 (#76).
 - DKIM, ARC and DMARC: a tag repeated in a `DKIM-Signature`, `ARC-Message-Signature` or `ARC-Seal` header, or in a DKIM key, DKIM report, ATPS or DMARC record, invalidates it with `Error::Parse` (RFC 6376 Section 3.2) instead of the last value replacing the earlier ones. Thanks to UCSB PLSE for reporting.
 
 ## [0.16.1] - 2026-11-28

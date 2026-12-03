@@ -7,7 +7,7 @@
 use super::{Macro, Mechanism, Qualifier, SpfIdentity, SpfRecord, Variables};
 use crate::DnsError;
 use crate::Instant;
-use crate::dns::{DnsCache, Negative, has_valid_labels};
+use crate::dns::{DnsCache, Negative};
 use crate::{
     Error, MessageAuthenticator, Parameters, RecordSet, ResolverCache, SpfOutput, SpfResult,
     dns::cache::NoCache,
@@ -168,7 +168,10 @@ impl MessageAuthenticator {
     {
         let params = params.into();
         let domain = params.input.domain;
-        let ip = params.input.ip;
+        let ip = match params.input.ip {
+            IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4),
+            ip => ip,
+        };
         let helo_domain = params.input.helo_domain;
         let host_domain = params.input.host_domain;
         let (sender, identity) = match &params.input.sender {
@@ -177,7 +180,7 @@ impl MessageAuthenticator {
         };
 
         let output = SpfOutput::new(domain.to_string()).with_identity(identity);
-        if domain.is_empty() || domain.len() > 255 || !has_valid_labels(domain) {
+        if !is_valid_domain(domain) {
             return output.with_result(SpfResult::None);
         }
         let postmaster;
@@ -218,14 +221,7 @@ impl MessageAuthenticator {
                             .with_result(SpfResult::PermError)
                             .with_report(&spf_record);
                     }
-                    if let Some(ptr) = self
-                        .ptr_lookup(ip, params.ptr_cache())
-                        .await
-                        .ok()
-                        .and_then(|ptrs| ptrs.records.first().map(|ptr| ptr.as_bytes().to_vec()))
-                    {
-                        vars.set_validated_domain(ptr);
-                    }
+                    vars.set_validated_domain(self.validated_domain(&params, ip, &domain).await);
                     has_p_var = true;
                 }
 
@@ -443,6 +439,15 @@ impl MessageAuthenticator {
                         .with_result(SpfResult::PermError)
                         .with_report(&spf_record);
                 }
+                if !has_p_var && macro_string.needs_ptr() {
+                    if !lookup_limit.can_lookup() {
+                        return output
+                            .with_result(SpfResult::PermError)
+                            .with_report(&spf_record);
+                    }
+                    vars.set_validated_domain(self.validated_domain(&params, ip, &domain).await);
+                    has_p_var = true;
+                }
 
                 let target_name = macro_string.eval(&vars, &domain, true);
                 let redirect = self
@@ -494,11 +499,20 @@ impl MessageAuthenticator {
             }
         }
 
-        if let (Some(macro_string), Some(SpfResult::Fail)) = (&spf_record.exp, &result)
-            && let Ok(macro_string) = self
+        if let (Some(macro_string), Some(SpfResult::Fail)) = (&spf_record.exp, &result) {
+            if !has_p_var && macro_string.needs_ptr() {
+                vars.set_validated_domain(self.validated_domain(&params, ip, &domain).await);
+                has_p_var = true;
+            }
+            let Ok(macro_string) = self
                 .txt_lookup::<Macro>(macro_string.eval(&vars, &domain, true), params.txt_cache())
                 .await
-        {
+            else {
+                return output.with_result(SpfResult::Fail).with_report(&spf_record);
+            };
+            if !has_p_var && macro_string.needs_ptr() {
+                vars.set_validated_domain(self.validated_domain(&params, ip, &domain).await);
+            }
             return output
                 .with_result(SpfResult::Fail)
                 .with_explanation(macro_string.eval(&vars, &domain, false).into_owned())
@@ -508,6 +522,45 @@ impl MessageAuthenticator {
         output
             .with_result(result.unwrap_or(SpfResult::Neutral))
             .with_report(&spf_record)
+    }
+
+    async fn validated_domain<'x, C: DnsCache>(
+        &self,
+        params: &Parameters<'x, SpfParameters<'x>, C>,
+        ip: IpAddr,
+        domain: &str,
+    ) -> Cow<'static, [u8]> {
+        let Ok(records) = self.ptr_lookup(ip, params.ptr_cache()).await else {
+            return Cow::Borrowed(UNKNOWN);
+        };
+        let domain = domain.strip_suffix('.').unwrap_or(domain);
+        let mut validated: Option<(&str, PtrRank)> = None;
+        for record in records.records.iter().take(MAX_PTR_NAMES) {
+            let name = record.strip_suffix('.').unwrap_or(record);
+            let rank = PtrRank::new(name, domain);
+            if validated.is_some_and(|(_, best)| best <= rank) {
+                continue;
+            }
+            if let Ok(true) = self
+                .ip_matches(
+                    record,
+                    ip,
+                    u32::MAX,
+                    u128::MAX,
+                    params.ipv4_cache(),
+                    params.ipv6_cache(),
+                )
+                .await
+            {
+                validated = Some((name, rank));
+                if rank == PtrRank::Domain {
+                    break;
+                }
+            }
+        }
+        validated.map_or(Cow::Borrowed(UNKNOWN), |(name, _)| {
+            Cow::Owned(name.as_bytes().to_vec())
+        })
     }
 
     async fn ip_matches(
@@ -534,6 +587,51 @@ impl MessageAuthenticator {
                 .any(|addr| ip.matches_ipv6_mask(addr, ip6_mask)),
         })
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PtrRank {
+    Domain,
+    Subdomain,
+    Other,
+}
+
+impl PtrRank {
+    fn new(name: &str, domain: &str) -> Self {
+        match name
+            .len()
+            .checked_sub(domain.len())
+            .and_then(|split| name.split_at_checked(split))
+        {
+            Some(("", suffix)) if suffix.eq_ignore_ascii_case(domain) => PtrRank::Domain,
+            Some((prefix, suffix))
+                if prefix.ends_with('.') && suffix.eq_ignore_ascii_case(domain) =>
+            {
+                PtrRank::Subdomain
+            }
+            _ => PtrRank::Other,
+        }
+    }
+}
+
+fn is_valid_domain(domain: &str) -> bool {
+    let name = domain.strip_suffix('.').unwrap_or(domain);
+    let Some((labels, top_label)) = name.rsplit_once('.') else {
+        return false;
+    };
+    domain.len() <= MAX_DOMAIN_LEN
+        && labels.split('.').all(is_valid_label)
+        && is_valid_label(top_label)
+        && !top_label.starts_with('-')
+        && !top_label.ends_with('-')
+        && top_label.chars().any(char::is_alphabetic)
+        && top_label
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || ch == '-')
+}
+
+fn is_valid_label(label: &str) -> bool {
+    !label.is_empty() && label.chars().count() <= MAX_LABEL_LEN
 }
 
 fn postmaster_at(domain: &str) -> String {
@@ -740,6 +838,9 @@ impl From<Error> for SpfResult {
 }
 
 const MAX_PTR_NAMES: usize = 10;
+const MAX_DOMAIN_LEN: usize = 255;
+const MAX_LABEL_LEN: usize = 63;
+const UNKNOWN: &[u8] = b"unknown";
 
 struct LookupLimit {
     num_lookups: u32,
@@ -783,7 +884,40 @@ mod test {
         spf::{Macro, SpfRecord},
     };
 
-    use super::SpfParameters;
+    use super::{SpfParameters, is_valid_domain};
+
+    // Malformed or non multi-label domains return none before any lookup (RFC 7208 4.3).
+    #[test]
+    fn spf_valid_domain() {
+        for domain in [
+            "example.com",
+            "example.com.",
+            "mail.example-1.com",
+            "_spf.example.com",
+            "xn--bcher-kva.example",
+            "bücher.example",
+        ] {
+            assert!(is_valid_domain(domain), "{domain}");
+        }
+        for domain in [
+            "",
+            ".",
+            "localhost",
+            "A...example.com",
+            ".example.com",
+            "example..com",
+            "[1.2.3.5]",
+            "1.2.3.5",
+            "example.123",
+            "example.-com",
+            "example.com-",
+            "example.com..",
+        ] {
+            assert!(!is_valid_domain(domain), "{domain}");
+        }
+        assert!(is_valid_domain(&format!("{}.com", "a".repeat(63))));
+        assert!(!is_valid_domain(&format!("{}.com", "a".repeat(64))));
+    }
 
     #[tokio::test]
     async fn spf_verify() {

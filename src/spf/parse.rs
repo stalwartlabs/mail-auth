@@ -36,7 +36,7 @@ impl TxtRecordParser for SpfRecord {
         let mut rr = u8::MAX;
         let mut directives = Vec::new();
 
-        while let Some((term, qualifier, mut stop_char)) = record.next_term() {
+        while let Some((term, qualifier, stop_char)) = record.next_term() {
             match term {
                 A | MX => {
                     let mut ip4_cidr_length = 32;
@@ -46,14 +46,51 @@ impl TxtRecordParser for SpfRecord {
                     match stop_char {
                         b' ' => (),
                         b':' | b'=' => {
-                            let (ds, stop_char) = record.macro_string(false)?;
-                            macro_string = ds;
-                            if stop_char == b'/' {
-                                let (l1, l2) = record.dual_cidr_length()?;
+                            let input = record.as_slice();
+                            let slash = find_le_space_or2(input, b'/', b'/');
+                            let cidr_suffix = match input.split_at_checked(slash) {
+                                Some((domain_spec, [b'/', after @ ..])) => {
+                                    let (cidr, rest) = after
+                                        .split_at_checked(find_ascii_whitespace(after))
+                                        .unwrap_or((after, &[]));
+                                    cidr.iter()
+                                        .all(|&ch| ch.is_ascii_digit() || ch == b'/')
+                                        .then_some((domain_spec, cidr, rest))
+                                }
+                                _ => None,
+                            };
+                            if let Some((domain_spec, cidr, rest)) = cidr_suffix {
+                                record = rest.iter();
+                                macro_string =
+                                    domain_spec.iter().macro_string(MacroKind::DomainSpec)?;
+                                let (l1, l2) = cidr.iter().dual_cidr_length()?;
                                 ip4_cidr_length = l1;
                                 ip6_cidr_length = l2;
-                            } else if stop_char != b' ' {
-                                return Err(Error::Parse);
+                            } else if input.get(slash) != Some(&b'/') {
+                                macro_string = record.macro_string(MacroKind::DomainSpec)?;
+                            } else {
+                                let (term, rest) = input
+                                    .split_at_checked(find_ascii_whitespace(input))
+                                    .unwrap_or((input, &[]));
+                                record = rest.iter();
+                                let (domain_spec, cidr) = split_dual_cidr(term);
+                                macro_string = domain_spec
+                                    .iter()
+                                    .macro_string(MacroKind::DomainSpecWithSlash)?;
+                                if let Some(Macro::Literal(literal)) =
+                                    macro_items(&macro_string).last()
+                                    && literal
+                                        .rsplit(|&ch| ch == b'.')
+                                        .next()
+                                        .is_some_and(|label| memchr::memchr(b'/', label).is_some())
+                                {
+                                    return Err(Error::Parse);
+                                }
+                                if let Some(cidr) = cidr {
+                                    let (l1, l2) = cidr.iter().dual_cidr_length()?;
+                                    ip4_cidr_length = l1;
+                                    ip6_cidr_length = l2;
+                                }
                             }
                         }
                         b'/' => {
@@ -92,19 +129,15 @@ impl TxtRecordParser for SpfRecord {
                     if stop_char != b':' {
                         return Err(Error::Parse);
                     }
-                    let (macro_string, stop_char) = record.macro_string(false)?;
-                    if stop_char == b' ' {
-                        directives.push(Directive::new(
-                            qualifier,
-                            if term == INCLUDE {
-                                Mechanism::Include { macro_string }
-                            } else {
-                                Mechanism::Exists { macro_string }
-                            },
-                        ));
-                    } else {
-                        return Err(Error::Parse);
-                    }
+                    let macro_string = record.macro_string(MacroKind::DomainSpec)?;
+                    directives.push(Directive::new(
+                        qualifier,
+                        if term == INCLUDE {
+                            Mechanism::Include { macro_string }
+                        } else {
+                            Mechanism::Exists { macro_string }
+                        },
+                    ));
                 }
                 IP4 => {
                     if stop_char != b':' {
@@ -145,27 +178,18 @@ impl TxtRecordParser for SpfRecord {
                     ));
                 }
                 PTR => {
-                    let mut macro_string = Macro::None;
-                    if stop_char == b':' {
-                        let (ds, stop_char_) = record.macro_string(false)?;
-                        macro_string = ds;
-                        stop_char = stop_char_;
-                    }
-
-                    if stop_char == b' ' {
-                        directives.push(Directive::new(qualifier, Mechanism::Ptr { macro_string }));
-                    } else {
-                        return Err(Error::Parse);
-                    }
+                    let macro_string = match stop_char {
+                        b':' => record.macro_string(MacroKind::DomainSpec)?,
+                        b' ' => Macro::None,
+                        _ => return Err(Error::Parse),
+                    };
+                    directives.push(Directive::new(qualifier, Mechanism::Ptr { macro_string }));
                 }
                 EXP | REDIRECT => {
                     if stop_char != b'=' {
                         return Err(Error::Parse);
                     }
-                    let (macro_string, stop_char) = record.macro_string(false)?;
-                    if stop_char != b' ' {
-                        return Err(Error::Parse);
-                    }
+                    let macro_string = record.macro_string(MacroKind::DomainSpec)?;
                     if term == REDIRECT {
                         if redirect.is_none() {
                             redirect = macro_string.into()
@@ -197,7 +221,7 @@ impl TxtRecordParser for SpfRecord {
                     let mut parts = record.as_slice().splitn(2, u8::is_ascii_whitespace);
                     let value = parts.next().unwrap_or_default();
                     if memchr::memchr(b'%', value).is_some() {
-                        value.iter().macro_string_slow(true)?;
+                        value.iter().macro_string_slow(MacroKind::Explanation)?;
                     }
                     record = parts.next().unwrap_or_default().iter();
                 }
@@ -289,7 +313,7 @@ const RR: u64 = ((b'r' as u64) << 8) | (b'r' as u64);
 
 pub(crate) trait SPFParser: Sized {
     fn next_term(&mut self) -> Option<(u64, Qualifier, u8)>;
-    fn macro_string(&mut self, is_exp: bool) -> crate::Result<(Macro, u8)>;
+    fn macro_string(&mut self, kind: MacroKind) -> crate::Result<Macro>;
     fn ip4(&mut self) -> crate::Result<(Ipv4Addr, u8)>;
     fn ip6(&mut self) -> crate::Result<(Ipv6Addr, u8)>;
     fn cidr_length(&mut self) -> crate::Result<u8>;
@@ -355,37 +379,35 @@ impl SPFParser for Iter<'_, u8> {
         }
     }
 
-    fn macro_string(&mut self, is_exp: bool) -> crate::Result<(Macro, u8)> {
+    fn macro_string(&mut self, kind: MacroKind) -> crate::Result<Macro> {
         let input = self.as_slice();
         let mut pos = 0;
 
         loop {
             let rest = input.get(pos..).unwrap_or_default();
             let hit = pos
-                + if is_exp {
-                    memchr::memchr(b'%', rest).unwrap_or(rest.len())
-                } else {
-                    find_le_space_or2(rest, b'%', b'/')
+                + match kind {
+                    MacroKind::Explanation => memchr::memchr(b'%', rest).unwrap_or(rest.len()),
+                    MacroKind::DomainSpec => find_le_space_or2(rest, b'%', b'/'),
+                    MacroKind::DomainSpecWithSlash => find_le_space_or2(rest, b'%', b'%'),
                 };
 
             match input.get(hit) {
                 None => {
                     *self = [].iter();
-                    return literal_macro(input, b' ');
+                    return literal_macro(input);
                 }
                 Some(&b'%') => break,
-                Some(&ch) if !is_exp && (ch == b'/' || ch.is_ascii_whitespace()) => {
+                Some(&b'/') if kind == MacroKind::DomainSpec => return Err(Error::Parse),
+                Some(ch) if kind != MacroKind::Explanation && ch.is_ascii_whitespace() => {
                     *self = input.get(hit + 1..).unwrap_or_default().iter();
-                    return literal_macro(
-                        input.get(..hit).unwrap_or_default(),
-                        if ch == b'/' { b'/' } else { b' ' },
-                    );
+                    return literal_macro(input.get(..hit).unwrap_or_default());
                 }
                 Some(_) => pos = hit + 1,
             }
         }
 
-        self.macro_string_slow(is_exp)
+        self.macro_string_slow(kind)
     }
 
     fn ip4(&mut self) -> crate::Result<(Ipv4Addr, u8)> {
@@ -717,24 +739,55 @@ const HEX_NIBBLE: [u8; 256] = {
     table
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MacroKind {
+    DomainSpec,
+    DomainSpecWithSlash,
+    Explanation,
+}
+
+fn macro_items(macro_string: &Macro) -> &[Macro] {
+    match macro_string {
+        Macro::List(list) => list,
+        single => std::slice::from_ref(single),
+    }
+}
+
+fn split_dual_cidr(term: &[u8]) -> (&[u8], Option<&[u8]>) {
+    let Some(head) = strip_cidr_length(term) else {
+        return (term, None);
+    };
+    let domain_spec = match head.strip_suffix(b"/") {
+        Some(ip4_part) => strip_cidr_length(ip4_part).unwrap_or(ip4_part),
+        None => strip_cidr_length(head).unwrap_or(head),
+    };
+    (domain_spec, term.get(domain_spec.len() + 1..))
+}
+
+fn strip_cidr_length(term: &[u8]) -> Option<&[u8]> {
+    let mut parts = term.rsplitn(2, |&ch| ch == b'/');
+    let digits = parts.next()?;
+    let head = parts.next()?;
+    (!digits.is_empty() && digits.iter().all(u8::is_ascii_digit)).then_some(head)
+}
+
 #[inline(always)]
-fn literal_macro(literal: &[u8], stop_char: u8) -> crate::Result<(Macro, u8)> {
+fn literal_macro(literal: &[u8]) -> crate::Result<Macro> {
     if literal.is_empty() {
         Err(Error::Parse)
     } else {
-        Ok((Macro::Literal(literal.into()), stop_char))
+        Ok(Macro::Literal(literal.into()))
     }
 }
 
 trait SPFMacroParser {
-    fn macro_string_slow(&mut self, is_exp: bool) -> crate::Result<(Macro, u8)>;
+    fn macro_string_slow(&mut self, kind: MacroKind) -> crate::Result<Macro>;
 }
 
 impl SPFMacroParser for Iter<'_, u8> {
     #[inline(never)]
     #[allow(clippy::while_let_on_iterator)]
-    fn macro_string_slow(&mut self, is_exp: bool) -> crate::Result<(Macro, u8)> {
-        let mut stop_char = b' ';
+    fn macro_string_slow(&mut self, kind: MacroKind) -> crate::Result<Macro> {
         let mut last_is_pct = false;
         let mut literal = Vec::with_capacity(16);
         let mut macro_string = Vec::new();
@@ -765,7 +818,7 @@ impl SPFMacroParser for Iter<'_, u8> {
                         .next()
                         .copied()
                         .and_then(|l| {
-                            if !is_exp {
+                            if kind != MacroKind::Explanation {
                                 Variable::parse(l)
                             } else {
                                 Variable::parse_exp(l)
@@ -810,14 +863,13 @@ impl SPFMacroParser for Iter<'_, u8> {
                         delimiters,
                     });
                 }
-                b'/' if !is_exp => {
-                    stop_char = ch;
-                    break;
+                b'/' if kind == MacroKind::DomainSpec => {
+                    return Err(Error::Parse);
                 }
                 _ => {
                     if last_is_pct {
                         return Err(Error::Parse);
-                    } else if !ch.is_ascii_whitespace() || is_exp {
+                    } else if !ch.is_ascii_whitespace() || kind == MacroKind::Explanation {
                         literal.push(ch);
                     } else {
                         break;
@@ -837,12 +889,9 @@ impl SPFMacroParser for Iter<'_, u8> {
         }
 
         match macro_string.len() {
-            1 => macro_string
-                .pop()
-                .map(|m| (m, stop_char))
-                .ok_or(Error::Parse),
+            1 => macro_string.pop().ok_or(Error::Parse),
             0 => Err(Error::Parse),
-            _ => Ok((Macro::List(macro_string.into_boxed_slice()), stop_char)),
+            _ => Ok(Macro::List(macro_string.into_boxed_slice())),
         }
     }
 }
@@ -905,7 +954,7 @@ impl Variable {
 
 impl TxtRecordParser for Macro {
     fn parse(record: &[u8]) -> crate::Result<Self> {
-        record.iter().macro_string(true).map(|(m, _)| m)
+        record.iter().macro_string(MacroKind::Explanation)
     }
 }
 

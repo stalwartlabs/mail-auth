@@ -291,11 +291,10 @@ impl Mechanism {
     /// which requires a PTR lookup of the client IP before expansion.
     pub fn needs_ptr(&self) -> bool {
         match self {
-            Mechanism::All
-            | Mechanism::Ip4 { .. }
-            | Mechanism::Ip6 { .. }
-            | Mechanism::Ptr { .. } => false,
-            Mechanism::Include { macro_string } => macro_string.needs_ptr(),
+            Mechanism::All | Mechanism::Ip4 { .. } | Mechanism::Ip6 { .. } => false,
+            Mechanism::Include { macro_string } | Mechanism::Ptr { macro_string } => {
+                macro_string.needs_ptr()
+            }
             Mechanism::A { macro_string, .. } => macro_string.needs_ptr(),
             Mechanism::Mx { macro_string, .. } => macro_string.needs_ptr(),
             Mechanism::Exists { macro_string } => macro_string.needs_ptr(),

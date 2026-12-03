@@ -1,0 +1,87 @@
+name: Empty local part (RFC 7208 4.3)
+records:
+  spf: example.net v=spf1 -all exp=exp.example.net
+  exp: exp.example.net %{l}
+tests:
+  - domain: mail.example.net
+    sender: @example.net
+    ip: 1.2.3.4
+    expect: fail postmaster
+
+---
+name: Validated domain in exp text (RFC 7208 7.3)
+records:
+  spf: e6.example.com v=spf1 -all exp=e6msg.example.com
+  exp: e6msg.example.com connect from %{p}
+  a: mx.example.com 192.168.218.41, 192.168.218.42
+  aaaa: mx.example.com cafe:babe::2, cafe:babe::3
+  ptr: 192.168.218.40 mx.example.com.
+  ptr: 192.168.218.41 mx.example.com.
+  ptr: cafe:babe::1 mx.example.com.
+  ptr: cafe:babe::3 mx.example.com.
+tests:
+  - domain: msgbas2x.cos.example.com
+    sender: test@e6.example.com
+    ip: 192.168.218.40
+    expect: fail connect from unknown
+  - domain: msgbas2x.cos.example.com
+    sender: test@e6.example.com
+    ip: 192.168.218.41
+    expect: fail connect from mx.example.com
+  - domain: msgbas2x.cos.example.com
+    sender: test@e6.example.com
+    ip: cafe:babe::1
+    expect: fail connect from unknown
+  - domain: msgbas2x.cos.example.com
+    sender: test@e6.example.com
+    ip: cafe:babe::3
+    expect: fail connect from mx.example.com
+
+---
+name: Validated domain in a mechanism, subdomain preferred (RFC 7208 7.3)
+records:
+  spf: e7.example.com v=spf1 exists:%{p}.should.example.com ~exists:%{p}.ok.example.com
+  a: mx.example.com 192.168.218.42
+  a: mx.e7.example.com 192.168.218.42
+  a: mx.e7.example.com.should.example.com 127.0.0.2
+  a: mx.example.com.ok.example.com 127.0.0.2
+  ptr: 192.168.218.42 mx.example.com., mx.e7.example.com.
+tests:
+  - domain: msgbas2x.cos.example.com
+    sender: test@e7.example.com
+    ip: 192.168.218.42
+    expect: pass
+
+---
+name: Colon and slash in a domain-spec (RFC 7208 7.1)
+records:
+  spf: e11.example.com v=spf1 a:foo:bar/baz.example.com
+  spf: e11mx.example.com v=spf1 mx:foo:bar/baz.example.com
+  spf: e11cidr.example.com v=spf1 a:foo:bar/baz.example.com/24//64 -all
+  a: foo:bar/baz.example.com 1.2.3.4
+  mx: foo:bar/baz.example.com 1.2.3.4
+tests:
+  - domain: mail.example.com
+    sender: foo@e11.example.com
+    ip: 1.2.3.4
+    expect: pass
+  - domain: mail.example.com
+    sender: foo@e11.example.com
+    ip: ::ffff:1.2.3.4
+    expect: pass
+  - domain: mail.example.com
+    sender: foo@e11mx.example.com
+    ip: 1.2.3.4
+    expect: pass
+  - domain: mail.example.com
+    sender: foo@e11mx.example.com
+    ip: ::ffff:1.2.3.4
+    expect: pass
+  - domain: mail.example.com
+    sender: foo@e11cidr.example.com
+    ip: 1.2.3.200
+    expect: pass
+  - domain: mail.example.com
+    sender: foo@e11cidr.example.com
+    ip: 1.2.4.1
+    expect: fail

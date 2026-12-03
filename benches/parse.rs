@@ -5,7 +5,7 @@
  */
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-use mail_auth::AuthenticatedMessage;
+use mail_auth::{AuthenticatedMessage, dns::TxtRecordParser, spf::SpfRecord};
 use std::hint::black_box;
 
 const FIXTURES: [(&str, &str, bool); 3] = [
@@ -18,6 +18,24 @@ const FIXTURES: [(&str, &str, bool); 3] = [
     ),
 ];
 const EXTRA_BODY_LINES: usize = 1000;
+const SPF_RECORDS: [(&str, &str); 4] = [
+    (
+        "include",
+        "v=spf1 include:_spf.google.com include:spf.protection.outlook.com ~all",
+    ),
+    (
+        "ip",
+        "v=spf1 ip4:192.0.2.0/24 ip4:198.51.100.7 ip6:2001:db8::/32 ip6:2001:db8:1::1 -all",
+    ),
+    (
+        "a-mx",
+        "v=spf1 a mx a:mail.example.com/28 mx:example.org/24//64 a:colo.example.com//96 -all",
+    ),
+    (
+        "macro",
+        "v=spf1 exists:%{ir}.%{l1r+-}._spf.%{d} a:%{d2}/24 redirect=_spf.%{d} exp=explain._spf.%{d}",
+    ),
+];
 
 fn message(fixture: &str, dns_preamble: bool, extra_body: bool) -> Vec<u8> {
     let raw = match fixture.split_once("\n\n") {
@@ -49,5 +67,16 @@ fn parse(c: &mut Criterion) {
     }
 }
 
-criterion_group!(benches, parse);
+fn parse_spf(c: &mut Criterion) {
+    let mut group = c.benchmark_group("parse/spf");
+    for (label, record) in SPF_RECORDS {
+        group.throughput(Throughput::Bytes(record.len() as u64));
+        group.bench_function(label, |b| {
+            b.iter(|| SpfRecord::parse(black_box(record.as_bytes())))
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, parse, parse_spf);
 criterion_main!(benches);

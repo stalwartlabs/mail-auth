@@ -11,6 +11,7 @@ use std::{borrow::Cow, net::IpAddr};
 
 const DEFAULT_DELIMITERS: u64 = 1u64 << (b'.' - b'+');
 const LAST_DELIMITER: u8 = b'_' - b'+';
+const POSTMASTER: &[u8] = b"postmaster";
 
 impl Macro {
     /// Expands the macro string using `vars` (RFC 7208, Section 7.3).
@@ -139,17 +140,17 @@ impl<'x> Variables<'x> {
     }
 
     /// Sets the `s` macro and, when the value contains `@`, the `l` (local
-    /// part) and `o` (domain) macros.
+    /// part) and `o` (domain) macros. An empty local part sets `l` to
+    /// `postmaster` (RFC 7208, Section 4.3).
     pub fn set_sender(&mut self, value: impl Into<Cow<'x, [u8]>>) {
         let value = value.into();
         for (pos, ch) in value.iter().enumerate() {
             if ch == &b'@' {
-                if pos > 0 {
-                    self.vars[Variable::SenderLocalPart as usize] = match &value {
-                        Cow::Borrowed(value) => (&value[..pos]).into(),
-                        Cow::Owned(value) => value[..pos].to_vec().into(),
-                    };
-                }
+                self.vars[Variable::SenderLocalPart as usize] = match &value {
+                    _ if pos == 0 => Cow::Borrowed(POSTMASTER),
+                    Cow::Borrowed(value) => (&value[..pos]).into(),
+                    Cow::Owned(value) => value[..pos].to_vec().into(),
+                };
                 self.vars[Variable::SenderDomainPart as usize] = match &value {
                     Cow::Borrowed(value) => (value.get(pos + 1..).unwrap_or_default()).into(),
                     Cow::Owned(value) => (value.get(pos + 1..).unwrap_or_default()).to_vec().into(),
@@ -348,7 +349,10 @@ fn add_part(result: &mut Vec<u8>, part: &[u8], pos: usize, escape: bool) {
 mod test {
     use std::net::IpAddr;
 
-    use crate::spf::{Variables, parse::SPFParser};
+    use crate::spf::{
+        Variables,
+        parse::{MacroKind, SPFParser},
+    };
 
     #[test]
     fn expand_macro() {
@@ -394,7 +398,11 @@ mod test {
                 "example.com.trusted-domains.example.net",
             ),
         ] {
-            let (m, _) = macro_string.as_bytes().iter().macro_string(false).unwrap();
+            let m = macro_string
+                .as_bytes()
+                .iter()
+                .macro_string(MacroKind::DomainSpec)
+                .unwrap();
             assert_eq!(m.eval(&vars, "", false), expansion, "{macro_string:?}");
         }
 
@@ -425,7 +433,11 @@ mod test {
                 ),
             ),
         ] {
-            let (m, _) = macro_string.as_bytes().iter().macro_string(true).unwrap();
+            let m = macro_string
+                .as_bytes()
+                .iter()
+                .macro_string(MacroKind::Explanation)
+                .unwrap();
             assert_eq!(m.eval(&vars, "", false), expansion, "{macro_string:?}");
         }
     }
