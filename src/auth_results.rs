@@ -624,7 +624,6 @@ impl AsAuthResult for Error {
             Error::Dns(DnsError::InvalidRecordType) => "invalid dns record type",
             Error::Dns(DnsError::MultipleRecords) => "multiple dns records",
             Error::Dkim2(e) => {
-                // One header often goes to several recipients: leave out envelope addresses.
                 let mut comment = CommentWriter(header);
                 match e {
                     Dkim2Error::MailFromMismatch { i, .. } => {
