@@ -10,6 +10,7 @@ All notable changes to this project will be documented in this file. This projec
 
 ### Fixed
 - DKIM: a `DKIM-Signature` whose `h=` does not list `From` is rejected with `DkimError::FromNotSigned`, and one without `v=` with `Error::MissingParameters` (RFC 6376 Section 6.1.1); before, a signature not covering `From` verified after the `From` header was replaced. Thanks to UCSB PLSE for reporting.
+- DKIM2: the `dkim2` Authentication-Results comment for a `MailFromMismatch` or `RcptToMismatch` no longer includes the envelope address, so one header added to a message for several recipients does not show one recipient's address to the others. The error's `Display` still includes it.
 - DKIM, ARC and DMARC: a tag repeated in a `DKIM-Signature`, `ARC-Message-Signature` or `ARC-Seal` header, or in a DKIM key, DKIM report, ATPS or DMARC record, invalidates it with `Error::Parse` (RFC 6376 Section 3.2) instead of the last value replacing the earlier ones. Thanks to UCSB PLSE for reporting.
 
 ## [0.16.1] - 2026-11-28

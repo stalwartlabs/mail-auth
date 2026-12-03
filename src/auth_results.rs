@@ -25,7 +25,7 @@ use crate::{
     IprevResult, SpfOutput, SpfResult,
     crypto::CryptoError,
     dkim::DkimError,
-    dkim2::{Dkim2Output, Verification},
+    dkim2::{Dkim2Error, Dkim2Output, Verification},
     dmarc::Policy,
     headers::{HeaderWriter, IntegerBuffer, Writer},
     spf::{SpfIdentity, verify::SpfParameters},
@@ -173,7 +173,8 @@ impl<'x> AuthenticationResults<'x> {
     /// The entry reports `header.d` (signing domain) and `header.i`
     /// (signature instance number) of the first link in the chain when the
     /// chain passed, or of the first link that did not pass otherwise. Both
-    /// are omitted for a provisional verification.
+    /// are omitted for a provisional verification. The comment on a failure
+    /// leaves out the envelope addresses of a `MAIL FROM` or `RCPT TO` mismatch.
     pub fn set_dkim2_result(&mut self, dkim2: &Dkim2Output) {
         self.auth_results.push_str(";\r\n\tdkim2=");
         dkim2.result().as_auth_result(&mut self.auth_results);
@@ -623,7 +624,17 @@ impl AsAuthResult for Error {
             Error::Dns(DnsError::InvalidRecordType) => "invalid dns record type",
             Error::Dns(DnsError::MultipleRecords) => "multiple dns records",
             Error::Dkim2(e) => {
-                write!(CommentWriter(header), "{e}").ok();
+                let mut comment = CommentWriter(header);
+                match e {
+                    Dkim2Error::MailFromMismatch { i, .. } => {
+                        write!(comment, "DKIM2-Signature i={i} MAIL FROM did not match")
+                    }
+                    Dkim2Error::RcptToMismatch { i, .. } => {
+                        write!(comment, "DKIM2-Signature i={i} RCPT TO did not match")
+                    }
+                    _ => write!(comment, "{e}"),
+                }
+                .ok();
                 header.push(')');
                 return;
             }

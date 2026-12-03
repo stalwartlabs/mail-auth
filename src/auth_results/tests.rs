@@ -487,7 +487,7 @@ fn received_spf_header_injection() {
     );
 }
 
-// Values from the message or envelope cannot break out of the dkim2 comment.
+// Values from the message cannot break out of the dkim2 comment.
 #[test]
 fn dkim2_comment_is_escaped() {
     use crate::{
@@ -495,14 +495,46 @@ fn dkim2_comment_is_escaped() {
         dkim2::{Dkim2Error, Dkim2Output},
     };
 
-    let output: Dkim2Output = Dkim2Result::PermError(Error::Dkim2(Dkim2Error::MailFromMismatch {
-        i: 2,
-        value: "<alice(work)\\x@example.com>\r\n".into(),
+    let output: Dkim2Output = Dkim2Result::PermError(Error::Dkim2(Dkim2Error::InvalidRecipe {
+        m: 2,
+        value: "{\"b\":(x)\\y\r\n".into(),
     }))
     .into();
     let auth_results = AuthenticationResults::new("mydomain.org").with_dkim2_result(&output);
     assert_eq!(
         auth_results.auth_results.rsplit_once("\tdkim2=").unwrap().1,
-        "permerror (DKIM2-Signature i=2 MAIL FROM <alice\\(work\\)\\\\x@example.com> did not match)"
+        "permerror (Message-Instance m=2 recipe {\"b\":\\(x\\)\\\\y is invalid)"
     );
+}
+
+#[test]
+fn dkim2_comment_omits_envelope_addresses() {
+    use crate::{
+        Dkim2Result,
+        dkim2::{Dkim2Error, Dkim2Output},
+    };
+
+    for (error, expected) in [
+        (
+            Dkim2Error::MailFromMismatch {
+                i: 2,
+                value: "bounce+bob=example.com@list.example".into(),
+            },
+            "fail (DKIM2-Signature i=2 MAIL FROM did not match)",
+        ),
+        (
+            Dkim2Error::RcptToMismatch {
+                i: 1,
+                value: "bob@example.com".into(),
+            },
+            "fail (DKIM2-Signature i=1 RCPT TO did not match)",
+        ),
+    ] {
+        let output: Dkim2Output = Dkim2Result::Fail(Error::Dkim2(error)).into();
+        let auth_results = AuthenticationResults::new("mydomain.org").with_dkim2_result(&output);
+        assert_eq!(
+            auth_results.auth_results.rsplit_once("\tdkim2=").unwrap().1,
+            expected
+        );
+    }
 }
