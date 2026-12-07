@@ -64,8 +64,9 @@ impl Signature {
     ///   RFC 8301 forbids for verifying.
     /// - [`DkimError::FromNotSigned`] when `h=` does not list `From` (RFC
     ///   6376, Section 6.1.1).
-    /// - [`Error::Parse`] when `i=` is not valid quoted printable, or when a
-    ///   tag name occurs more than once (RFC 6376, Section 3.2).
+    /// - [`Error::Parse`] when `i=` is not valid quoted printable, when a
+    ///   tag name occurs more than once (RFC 6376, Section 3.2), or when `h=`
+    ///   lists more than 256 header fields.
     /// - [`Error::MissingParameters`] when `v=` is missing, or any of `d=`,
     ///   `s=`, `b=`, `bh=` or `h=` is missing or empty.
     #[allow(clippy::while_let_on_iterator)]
@@ -114,7 +115,7 @@ impl Signature {
                     signature.cb = cb;
                 }
                 D => signature.d = header.text(true),
-                H => signature.h = header.items(),
+                H => signature.h = header.items().ok_or(Error::Parse)?,
                 I => signature.i = header.text_qp(true).ok_or(Error::Parse)?,
                 L => signature.l = header.number().unwrap_or(0),
                 S => signature.s = header.text(true),
@@ -923,5 +924,25 @@ mod test {
                 expected_result
             );
         }
+    }
+
+    // h= with more than 256 entries is rejected to bound header selection work.
+    #[test]
+    fn dkim_signature_h_limit() {
+        let signature = |count: usize| {
+            let mut h = String::from("from");
+            for i in 1..count {
+                h.push_str(&format!(":x{i}"));
+            }
+            format!("v=1; a=ed25519-sha256; d=example.org; s=sel; h={h}; bh=MTIz; b=dzdV")
+        };
+        assert_eq!(
+            Signature::parse(signature(256).as_bytes()).unwrap().h.len(),
+            256
+        );
+        assert_eq!(
+            Signature::parse(signature(257).as_bytes()),
+            Err(Error::Parse)
+        );
     }
 }

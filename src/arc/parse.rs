@@ -25,7 +25,7 @@ impl Signature {
     /// rejected by `verify_arc`), [`Error::Base64`] when `b=` or `bh=` is not valid
     /// base64, [`Error::MissingParameters`] when `d=`, `s=`, `b=`, `bh=` or
     /// `h=` is missing, [`Error::Parse`] when a tag name occurs more than
-    /// once, and [`Error::Dkim`] with
+    /// once or `h=` lists more than 256 header fields, and [`Error::Dkim`] with
     /// [`DkimError::UnsupportedAlgorithm`](crate::dkim::DkimError::UnsupportedAlgorithm)
     /// or
     /// [`DkimError::UnsupportedCanonicalization`](crate::dkim::DkimError::UnsupportedCanonicalization)
@@ -72,7 +72,7 @@ impl Signature {
                     signature.cb = cb;
                 }
                 D => signature.d = header.text(true),
-                H => signature.h = header.items(),
+                H => signature.h = header.items().ok_or(Error::Parse)?,
                 L => signature.l = header.number().unwrap_or(0),
                 S => signature.s = header.text(true),
                 T => signature.t = header.number().unwrap_or(0),
@@ -228,5 +228,25 @@ mod test {
             Err(Error::Parse)
         );
         assert!(Seal::parse(b"i=1; a=rsa-sha1; cv=none; d=example.org; s=sel; b=dzdV").is_err());
+    }
+
+    // ARC-Message-Signature h= with more than 256 entries is rejected.
+    #[test]
+    fn arc_signature_h_limit() {
+        let signature = |count: usize| {
+            let mut h = String::from("from");
+            for i in 1..count {
+                h.push_str(&format!(":x{i}"));
+            }
+            format!("i=1; a=rsa-sha256; d=example.org; s=sel; h={h}; bh=MTIz; b=dzdV")
+        };
+        assert_eq!(
+            Signature::parse(signature(256).as_bytes()).unwrap().h.len(),
+            256
+        );
+        assert_eq!(
+            Signature::parse(signature(257).as_bytes()),
+            Err(Error::Parse)
+        );
     }
 }

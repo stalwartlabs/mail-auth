@@ -9,7 +9,7 @@ use encodify::{base64, qp};
 use memchr::{memchr, memchr_iter, memchr2};
 use std::{borrow::Cow, collections::HashSet, slice::Iter};
 
-const MAX_ITEMS: usize = 32;
+const MAX_SIGNED_HEADERS: usize = 256;
 const INLINE_TAGS: usize = 16;
 
 pub(crate) const V: u64 = b'v' as u64;
@@ -100,7 +100,7 @@ pub(crate) trait TagParser: Sized {
     fn uri(&mut self, base: Vec<u8>) -> String;
     fn headers_qp<T: ItemParser>(&mut self) -> Vec<T>;
     fn number(&mut self) -> Option<u64>;
-    fn items<T: ItemParser>(&mut self) -> Vec<T>;
+    fn items<T: ItemParser>(&mut self) -> Option<Vec<T>>;
     fn flag_value(&mut self) -> (u64, u8);
     fn flags<T: ItemParser + Into<u64>>(&mut self) -> u64;
     fn ignore(&mut self);
@@ -446,15 +446,20 @@ impl TagParser for Iter<'_, u8> {
         None
     }
 
-    fn items<T: ItemParser>(&mut self) -> Vec<T> {
+    fn items<T: ItemParser>(&mut self) -> Option<Vec<T>> {
         let (value, tail) = split_tag_value(self.as_slice());
         *self = tail.iter();
 
         if value.is_empty() {
-            return Vec::new();
+            return Some(Vec::new());
         }
 
-        let mut items = Vec::with_capacity(memchr_iter(b':', value).count().min(MAX_ITEMS) + 1);
+        let separators = memchr_iter(b':', value).take(MAX_SIGNED_HEADERS).count();
+        if separators == MAX_SIGNED_HEADERS {
+            return None;
+        }
+
+        let mut items = Vec::with_capacity(separators + 1);
         let mut scratch = Vec::new();
 
         for item in value.split(|&ch| ch == b':') {
@@ -463,7 +468,7 @@ impl TagParser for Iter<'_, u8> {
             }
         }
 
-        items
+        Some(items)
     }
 
     fn flags<T: ItemParser + Into<u64>>(&mut self) -> u64 {

@@ -26,6 +26,7 @@ use crate::{
 use mail_parser::{AddressList, HeaderForm, HeaderName, Message};
 
 const EXPECTED_HEADER_COUNT: usize = 32;
+const MAX_DKIM_SIGNATURES: usize = 16;
 
 /// An RFC 5322 message prepared for DKIM, DKIM2, ARC and DMARC verification.
 ///
@@ -360,6 +361,9 @@ impl<'x> AuthenticatedMessage<'x> {
     }
 
     fn parse_dkim(&mut self, name: &'x [u8], value: &'x [u8], strict: bool) {
+        if self.dkim_headers.len() >= MAX_DKIM_SIGNATURES {
+            return;
+        }
         match dkim::Signature::parse(value) {
             Ok(signature) if signature.l == 0 || !strict => {
                 let ha = HashAlgorithm::from(signature.a);
@@ -548,6 +552,10 @@ impl<'x> AuthenticatedMessage<'x> {
 
     /// Returns the `DKIM-Signature` headers (RFC 6376) that parsed
     /// successfully, in message order.
+    ///
+    /// Only the first 16 signatures that parse are kept; later
+    /// `DKIM-Signature` headers are ignored, as RFC 6376, Section 6.1 allows
+    /// to limit denial-of-service attacks.
     pub fn dkim_signatures(&self) -> &[Header<'x, dkim::Signature>] {
         &self.dkim_headers
     }
@@ -639,5 +647,31 @@ impl<'x> AuthenticatedMessage<'x> {
                 }
             });
         self.has_dkim_errors |= rejected;
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::{AuthenticatedMessage, MAX_DKIM_SIGNATURES};
+
+    // Only the first MAX_DKIM_SIGNATURES DKIM-Signature headers are parsed and verified.
+    #[test]
+    fn dkim_signature_count_limit() {
+        let mut raw = String::new();
+        for i in 0..MAX_DKIM_SIGNATURES + 4 {
+            raw.push_str(&format!(
+                "DKIM-Signature: v=1; a=ed25519-sha256; d=example{i}.org; s=sel; h=from; bh=MTIz; b=dzdV\r\n"
+            ));
+        }
+        raw.push_str("From: jdoe@example.org\r\n\r\nHello\r\n");
+        let message = AuthenticatedMessage::parse(raw.as_bytes()).unwrap();
+        let signatures = message.dkim_signatures();
+        assert_eq!(signatures.len(), MAX_DKIM_SIGNATURES);
+        assert_eq!(signatures[0].header.d, "example0.org");
+        assert_eq!(
+            signatures[MAX_DKIM_SIGNATURES - 1].header.d,
+            format!("example{}.org", MAX_DKIM_SIGNATURES - 1)
+        );
+        assert!(!message.has_dkim_errors());
     }
 }
