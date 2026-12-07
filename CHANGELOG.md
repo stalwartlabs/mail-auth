@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file. This project adheres to [Semantic Versioning](https://semver.org/).
 
-## [0.17.1] - Unreleased
+## [0.17.1] - 2026-12-07
 
 ### Fixed
 - DKIM and ARC: a `DKIM-Signature` or `ARC-Message-Signature` whose `h=` lists more than 256 header fields fails to parse with `Error::Parse`, and only the first 16 `DKIM-Signature` headers of a message are parsed and verified (RFC 6376 Section 6.1); before, a signature with tens of thousands of `h=` entries took seconds of CPU to verify, quadratic in their number. Thanks to @MaxRink for reporting.
