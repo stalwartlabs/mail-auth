@@ -607,3 +607,69 @@ async fn dmarc_alignment_is_case_insensitive() {
     let result = verify_aligned(&resolver, &caches, "hello@example.org", "EXAMPLE.ORG").await;
     assert_eq!(result.spf_result(), &DmarcResult::Pass);
 }
+
+#[tokio::test]
+async fn dmarc_rejects_malformed_author_addresses() {
+    let resolver = MessageAuthenticator::new_system_conf().unwrap();
+    let caches = DummyCaches::new();
+    for domain in ["bank.example", "attacker.example"] {
+        caches.txt_add(
+            format!("_dmarc.{domain}."),
+            DmarcRecord::parse(b"v=DMARC1; p=reject").unwrap(),
+            Instant::now() + Duration::new(3200, 0),
+        );
+    }
+
+    // Shapes that hide the author domain shown to the reader produce no Author Domain
+    for from in [
+        "victim@, attacker@attacker.example",
+        "victim@bank.example @attacker.example",
+        "<victim@bank.example\t@attacker.example>",
+        "\"victim\"@x\"@attacker.example",
+        "victim@attacker.example.",
+        "victim@attacker..example",
+        "victim@[192.0.2.1]",
+        "victim@bank.example, attacker@attacker.example",
+        "<@relay.example:victim@bank.example @attacker.example>",
+    ] {
+        let result = verify_aligned(&resolver, &caches, from, "attacker.example").await;
+        assert_eq!(result.domain(), "", "{from:?}");
+        assert_eq!(result.result(), DmarcResult::None, "{from:?}");
+    }
+
+    // Well-formed authors keep their Author Domain
+    for from in [
+        "attacker@attacker.example",
+        "Name <ATTACKER@Attacker.Example>, other@attacker.example",
+        "\"john smith\"@attacker.example",
+        "\"a\\\"b\"@attacker.example",
+        "user+tag@sub.attacker.example (comment)",
+        "user@_sub.attacker.example",
+        "Victim, attacker@attacker.example",
+        "@attacker.example",
+        "<@relay.example:user@attacker.example>",
+    ] {
+        let result = verify_aligned(&resolver, &caches, from, "attacker.example").await;
+        assert!(
+            result.domain().ends_with("attacker.example"),
+            "{from:?}: {:?}",
+            result.domain()
+        );
+    }
+}
+
+#[test]
+fn dmarc_author_domain_invalid_mailbox() {
+    // A From mailbox the parser rejected outright hides the Author Domain
+    let message = AuthenticatedMessage {
+        from: vec!["attacker@attacker.example".to_string()],
+        has_invalid_from: true,
+        ..Default::default()
+    };
+    assert_eq!(message.author_domain(), None);
+    let message = AuthenticatedMessage {
+        from: vec!["attacker@attacker.example".to_string()],
+        ..Default::default()
+    };
+    assert_eq!(message.author_domain().as_deref(), Some("attacker.example"));
+}

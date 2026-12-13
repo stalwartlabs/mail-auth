@@ -16,6 +16,78 @@ use crate::{
 };
 use std::{borrow::Cow, net::Ipv4Addr, sync::Arc};
 
+const LOCAL_PART_SPECIALS: &[u8] = b"@<>()[],;:\"\\";
+const MAX_DOMAIN_LEN: usize = 253;
+const MAX_LABEL_LEN: usize = 63;
+
+impl AuthenticatedMessage<'_> {
+    fn author_domain(&self) -> Option<Cow<'_, str>> {
+        if self.has_invalid_from {
+            return None;
+        }
+        let mut author: Option<Cow<'_, str>> = None;
+        for address in &self.from {
+            let address = address
+                .strip_prefix('@')
+                .and_then(|route| route.split_once(':'))
+                .map_or(address.as_str(), |(_, address)| address);
+            let (local, domain) = address.rsplit_once('@')?;
+            let domain = to_a_label(domain);
+            if !is_local_part(local) || !is_author_domain(&domain) {
+                return None;
+            }
+            match &author {
+                Some(author) if *author != domain => return None,
+                Some(_) => {}
+                None => author = Some(domain),
+            }
+        }
+        author
+    }
+}
+
+fn is_author_domain(domain: &str) -> bool {
+    domain.len() <= MAX_DOMAIN_LEN
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= MAX_LABEL_LEN
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        })
+}
+
+fn is_control(byte: u8) -> bool {
+    byte.is_ascii_control() && byte != b'\t'
+}
+
+fn is_local_part(local: &str) -> bool {
+    match local
+        .strip_prefix('"')
+        .and_then(|quoted| quoted.strip_suffix('"'))
+    {
+        Some(quoted) => {
+            let mut bytes = quoted.bytes();
+            while let Some(byte) = bytes.next() {
+                let valid = match byte {
+                    b'\\' => bytes.next().is_some_and(|escaped| !is_control(escaped)),
+                    b'"' => false,
+                    byte => !is_control(byte),
+                };
+                if !valid {
+                    return false;
+                }
+            }
+            true
+        }
+        None => local.bytes().all(|byte| {
+            !byte.is_ascii_whitespace()
+                && !byte.is_ascii_control()
+                && !LOCAL_PART_SPECIALS.contains(&byte)
+        }),
+    }
+}
+
 const DMARC_PREFIX: &str = "_dmarc.";
 const REPORT_PREFIX: &str = "._report._dmarc.";
 
@@ -127,20 +199,9 @@ impl MessageAuthenticator {
         let spf_output = params.input.spf_output;
         let cache_txt = params.txt_cache();
         let cache_ipv4 = params.ipv4_cache();
-        let mut rfc5322_from_domain = Cow::Borrowed("");
-        for from in &message.from {
-            if let Some((_, domain)) = from.rsplit_once('@') {
-                let domain = to_a_label(domain);
-                if rfc5322_from_domain.is_empty() {
-                    rfc5322_from_domain = domain;
-                } else if rfc5322_from_domain != domain {
-                    return DmarcOutput::default();
-                }
-            }
-        }
-        if rfc5322_from_domain.is_empty() {
+        let Some(rfc5322_from_domain) = message.author_domain() else {
             return DmarcOutput::default();
-        }
+        };
         let rfc5322_from_domain = rfc5322_from_domain.as_ref();
 
         let walk = match self.dmarc_tree_walk(rfc5322_from_domain, cache_txt).await {

@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.17.2] - Unreleased
+
+### Fixed
+- DMARC: the Author Domain now comes only from well-formed `From` addresses. There is none, as with several author domains, when a `From` mailbox has neither an address nor a display name (mail-parser leaves such a mailbox for an address it rejected), when an unquoted local part has blanks, control characters or specials, or when the domain is not a valid DNS name. Before, such mailboxes were skipped, or the text after the last `@` was used. An obsolete source route (`@relay:user@example.com`) is skipped.
+
 ## [0.17.1] - 2026-12-07
 
 ### Fixed

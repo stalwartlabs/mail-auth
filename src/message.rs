@@ -52,6 +52,7 @@ const MAX_DKIM_SIGNATURES: usize = 16;
 pub struct AuthenticatedMessage<'x> {
     pub(crate) headers: Vec<(&'x [u8], &'x [u8])>,
     pub(crate) from: Vec<String>,
+    pub(crate) has_invalid_from: bool,
     pub(crate) raw_message: &'x [u8],
     pub(crate) body_offset: u32,
     pub(crate) body_hashes: Vec<(Canonicalization, HashAlgorithm, u64, Vec<u8>)>,
@@ -458,11 +459,13 @@ impl<'x> AuthenticatedMessage<'x> {
 
     fn parse_from(&mut self, addresses: Option<AddressList<'_>>) {
         if let Some(addresses) = addresses {
-            self.from.extend(
-                addresses
-                    .mailboxes()
-                    .filter_map(|mailbox| mailbox.address().map(str::to_lowercase)),
-            );
+            for mailbox in addresses.mailboxes() {
+                match (mailbox.address(), mailbox.name()) {
+                    (Some(address), _) => self.from.push(address.to_lowercase()),
+                    (None, None) => self.has_invalid_from = true,
+                    (None, Some(_)) => {}
+                }
+            }
         }
     }
 
