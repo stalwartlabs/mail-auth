@@ -12,8 +12,9 @@ use crate::{
     crypto::{Ed25519Key, MlDsa44Key},
 };
 use encodify::base64;
+use rand::rngs::SysRng;
 use rsa::{
-    RsaPrivateKey, RsaPublicKey,
+    PrivateKey, PublicKey,
     pkcs1::{EncodeRsaPrivateKey, EncodeRsaPublicKey},
 };
 
@@ -38,9 +39,9 @@ impl DkimKeyPair {
     ///
     /// Returns [`Error::Crypto`] when key generation or encoding fails.
     pub fn generate_rsa(bits: usize) -> crate::Result<Self> {
-        let priv_key = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, bits)
+        let priv_key = PrivateKey::new(&mut SysRng, bits)
             .map_err(|err| Error::Crypto(CryptoError::Library(err.to_string())))?;
-        let pub_key = RsaPublicKey::from(&priv_key);
+        let pub_key = PublicKey::from(&priv_key);
 
         Ok(DkimKeyPair {
             private_key: priv_key

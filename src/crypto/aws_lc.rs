@@ -9,7 +9,6 @@
 use super::{
     Algorithm, CryptoError, ED25519_PUBLIC_KEY_LEN, HashContext, HashImpl, HashOutput,
     MLDSA44_MESSAGE_CAPACITY, Sha1, Sha256, Sha512, SigningKey, VerifyingKey,
-    aws_lc_mldsa::MlDsa44,
     mldsa::{self, CONTEXT, SIGNATURE_LEN, Seed, library_error},
     rsa_private_key_heap_size,
 };
@@ -21,7 +20,8 @@ use crate::{
 use aws_lc_rs::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY, SHA256, SHA512};
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{
-    ED25519, Ed25519KeyPair, KeyPair, RSA_PKCS1_1024_8192_SHA1_FOR_LEGACY_USE_ONLY,
+    ED25519, Ed25519KeyPair, KeyPair, ML_DSA_44, ML_DSA_44_SIGNING, ParsedPublicKey, PqdsaKeyPair,
+    PqdsaVerifier, RSA_PKCS1_1024_8192_SHA1_FOR_LEGACY_USE_ONLY,
     RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY, RSA_PKCS1_SHA256, RsaKeyPair,
     UnparsedPublicKey,
 };
@@ -442,7 +442,7 @@ impl VerifyingKey for Ed25519PublicKey {
 /// string. They are hedged (randomized), as the specification recommends, so
 /// signing the same input twice gives different signatures.
 pub struct MlDsa44Key {
-    inner: MlDsa44,
+    inner: PqdsaKeyPair,
 }
 
 impl MlDsa44Key {
@@ -484,9 +484,9 @@ impl MlDsa44Key {
     }
 
     fn from_seed(seed: &Seed) -> Result<Self> {
-        MlDsa44::from_seed(seed)
+        PqdsaKeyPair::from_seed(&ML_DSA_44_SIGNING, seed)
             .map(|inner| Self { inner })
-            .ok_or_else(|| library_error("Invalid ML-DSA-44 seed"))
+            .map_err(|_| library_error("Invalid ML-DSA-44 seed"))
     }
 
     /// Returns the 1312-byte ML-DSA-44 public key, as published in the `p=`
@@ -497,10 +497,7 @@ impl MlDsa44Key {
     /// Returns [`Error::Crypto`] with [`CryptoError::Library`] if the backend
     /// cannot export the public key.
     pub fn public_key(&self) -> Result<Vec<u8>> {
-        self.inner
-            .public_key()
-            .map(Vec::from)
-            .ok_or_else(|| library_error("Cannot export the ML-DSA-44 public key"))
+        Ok(self.inner.public_key().as_ref().to_vec())
     }
 }
 
@@ -510,10 +507,14 @@ impl SigningKey for MlDsa44Key {
     fn sign(&self, input: impl Writable) -> Result<Vec<u8>> {
         let mut message = Vec::with_capacity(MLDSA44_MESSAGE_CAPACITY);
         input.write(&mut message);
-        self.inner
-            .sign(&message, CONTEXT)
-            .map(Vec::from)
-            .ok_or_else(|| library_error("ML-DSA-44 signing failed"))
+        let mut signature = vec![0u8; SIGNATURE_LEN];
+        match self
+            .inner
+            .sign_with_context(&message, CONTEXT, &mut signature)
+        {
+            Ok(SIGNATURE_LEN) => Ok(signature),
+            _ => Err(library_error("ML-DSA-44 signing failed")),
+        }
     }
 
     fn algorithm(&self) -> Algorithm {
@@ -526,7 +527,7 @@ impl SigningKey for MlDsa44Key {
 }
 
 pub(crate) struct MlDsa44PublicKey {
-    inner: MlDsa44,
+    inner: PqdsaVerifier,
 }
 
 impl MlDsa44PublicKey {
@@ -534,10 +535,10 @@ impl MlDsa44PublicKey {
         bytes: &[u8],
     ) -> Result<Box<dyn VerifyingKey + Send + Sync>> {
         let key = mldsa::public_key_from_bytes(bytes)?;
-        Ok(Box::new(Self {
-            inner: MlDsa44::from_public_key(key)
-                .ok_or(Error::Crypto(CryptoError::MalformedPublicKey))?,
-        }))
+        ParsedPublicKey::new(&ML_DSA_44, key)
+            .and_then(|key| PqdsaVerifier::new(&key))
+            .map(|inner| Box::new(Self { inner }) as Box<dyn VerifyingKey + Send + Sync>)
+            .map_err(|_| Error::Crypto(CryptoError::MalformedPublicKey))
     }
 }
 
@@ -556,14 +557,12 @@ impl VerifyingKey for MlDsa44PublicKey {
         if !matches!(algorithm, Algorithm::MlDsa44) {
             return Err(Error::Crypto(CryptoError::IncompatibleAlgorithms));
         }
-        let signature: &[u8; SIGNATURE_LEN] = signature
-            .try_into()
-            .map_err(|_| Error::Crypto(CryptoError::FailedVerification))?;
-        if self.inner.verify(input, CONTEXT, signature) {
-            Ok(())
-        } else {
-            Err(Error::Crypto(CryptoError::FailedVerification))
+        if signature.len() != SIGNATURE_LEN {
+            return Err(Error::Crypto(CryptoError::FailedVerification));
         }
+        self.inner
+            .verify_with_context(input, CONTEXT, signature)
+            .map_err(|_| Error::Crypto(CryptoError::FailedVerification))
     }
 
     fn heap_size(&self) -> usize {

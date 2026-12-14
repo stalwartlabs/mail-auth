@@ -21,7 +21,7 @@ use crate::{
 use ed25519_dalek::Signer;
 use ml_dsa::{EncodedVerifyingKey, ExpandedSigningKey, MlDsa44};
 use rsa::{
-    BigUint, Pkcs1v15Sign, RsaPrivateKey,
+    BoxedUint, Pkcs1v15Sign, PrivateKey,
     pkcs1::{DecodeRsaPrivateKey, EncodeRsaPublicKey, der::Decode},
     pkcs8::DecodePrivateKey,
     traits::PublicKeyParts,
@@ -59,7 +59,7 @@ fn pkcs1v15_sha1() -> Pkcs1v15Sign {
 /// [`SigningKey`]. Load a key with [`from_key_der`](Self::from_key_der).
 #[derive(Debug)]
 pub struct RsaKey<T> {
-    inner: RsaPrivateKey,
+    inner: PrivateKey,
     padding: PhantomData<T>,
 }
 
@@ -74,9 +74,9 @@ impl<T: HashImpl> RsaKey<T> {
     /// in another format (such as SEC1) or cannot be decoded.
     pub fn from_key_der(key_der: PrivateKeyDer<'_>) -> Result<Self> {
         let inner = match key_der {
-            PrivateKeyDer::Pkcs1(der) => RsaPrivateKey::from_pkcs1_der(der.secret_pkcs1_der())
+            PrivateKeyDer::Pkcs1(der) => PrivateKey::from_pkcs1_der(der.secret_pkcs1_der())
                 .map_err(|err| Error::Crypto(CryptoError::Library(err.to_string())))?,
-            PrivateKeyDer::Pkcs8(der) => RsaPrivateKey::from_pkcs8_der(der.secret_pkcs8_der())
+            PrivateKeyDer::Pkcs8(der) => PrivateKey::from_pkcs8_der(der.secret_pkcs8_der())
                 .map_err(|err| Error::Crypto(CryptoError::Library(err.to_string())))?,
             _ => {
                 return Err(Error::Crypto(CryptoError::Library(
@@ -94,7 +94,7 @@ impl<T: HashImpl> RsaKey<T> {
     /// Returns the public key of the RSA key pair, encoded as a DER PKCS #1
     /// `RSAPublicKey`. Returns an empty vector if encoding fails.
     pub fn public_key(&self) -> Vec<u8> {
-        rsa::RsaPublicKey::from(&self.inner)
+        rsa::PublicKey::from(&self.inner)
             .to_pkcs1_der()
             .map(|der| der.as_bytes().to_vec())
             .unwrap_or_default()
@@ -219,7 +219,7 @@ impl SigningKey for Ed25519Key {
 }
 
 pub(crate) struct RsaPublicKey {
-    inner: rsa::RsaPublicKey,
+    inner: rsa::PublicKey,
 }
 
 /// Largest RSA modulus accepted.
@@ -230,20 +230,20 @@ impl RsaPublicKey {
         bytes: &[u8],
     ) -> Result<Box<dyn VerifyingKey + Send + Sync>> {
         let pkcs1 = match rsa::pkcs8::SubjectPublicKeyInfoRef::try_from(bytes) {
-            Ok(spki) => rsa::pkcs1::RsaPublicKey::from_der(
+            Ok(spki) => rsa::pkcs1::RsaPublicKeyRef::from_der(
                 spki.subject_public_key
                     .as_bytes()
                     .ok_or(Error::Crypto(CryptoError::MalformedPublicKey))?,
             ),
-            Err(_) => rsa::pkcs1::RsaPublicKey::from_der(bytes),
+            Err(_) => rsa::pkcs1::RsaPublicKeyRef::from_der(bytes),
         }
         .map_err(|_| Error::Crypto(CryptoError::MalformedPublicKey))?;
 
-        let n = BigUint::from_bytes_be(pkcs1.modulus.as_bytes());
-        let e = BigUint::from_bytes_be(pkcs1.public_exponent.as_bytes());
+        let n = BoxedUint::from_be_slice_vartime(pkcs1.modulus.as_bytes());
+        let e = BoxedUint::from_be_slice_vartime(pkcs1.public_exponent.as_bytes());
 
         Ok(Box::new(RsaPublicKey {
-            inner: rsa::RsaPublicKey::new_with_max_size(n, e, RSA_MAX_MODULUS_BITS)
+            inner: rsa::PublicKey::new_with_size_limits(n, e, 0..=RSA_MAX_MODULUS_BITS)
                 .map_err(|err| Error::Crypto(CryptoError::Library(err.to_string())))?,
         }))
     }
@@ -291,11 +291,11 @@ impl VerifyingKey for RsaPublicKey {
     }
 
     fn public_key_bits(&self) -> usize {
-        self.inner.n().bits()
+        self.inner.n().bit_width() as usize
     }
 
     fn heap_size(&self) -> usize {
-        self.inner.n().bits().div_ceil(8) + self.inner.e().bits().div_ceil(8)
+        (self.inner.n().bit_width().div_ceil(8) + self.inner.e().bit_width().div_ceil(8)) as usize
     }
 }
 

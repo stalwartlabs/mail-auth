@@ -66,8 +66,6 @@ impl std::fmt::Display for CryptoError {
 #[cfg(feature = "aws-lc-rs")]
 mod aws_lc;
 #[cfg(feature = "aws-lc-rs")]
-mod aws_lc_mldsa;
-#[cfg(feature = "aws-lc-rs")]
 pub use aws_lc::{Ed25519Key, MlDsa44Key, RsaKey};
 #[cfg(feature = "aws-lc-rs")]
 pub(crate) use aws_lc::{Ed25519PublicKey, MlDsa44PublicKey, RsaPublicKey};

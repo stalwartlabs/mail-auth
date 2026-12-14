@@ -1,7 +1,7 @@
 [package]
 name = "mail-auth"
 description = "DKIM, ARC, SPF and DMARC library for Rust"
-version = "0.17.2"
+version = "0.17.3"
 edition = "2024"
 authors = [ "Stalwart Labs LLC <hello@stalw.art>"]
 license = "Apache-2.0 OR MIT"
@@ -17,7 +17,7 @@ doctest = false
 
 [features]
 default = ["aws-lc-rs", "dns-hickory", "rustls-platform-verifier"]
-aws-lc-rs = ["dep:aws-lc-rs", "dep:aws-lc-sys", "dns-hickory", "hickory-resolver/tls-aws-lc-rs", "hickory-resolver/dnssec-aws-lc-rs"]
+aws-lc-rs = ["dep:aws-lc-rs", "dns-hickory", "hickory-resolver/tls-aws-lc-rs", "hickory-resolver/dnssec-aws-lc-rs"]
 rust-crypto = ["rsa", "rand", "ed25519-dalek", "sha1", "sha2", "ml-dsa"]
 generate = ["rsa", "rand"]
 dns-hickory = ["dep:hickory-resolver"]
@@ -32,11 +32,10 @@ encodify = "1.0"
 mail-parser = { version = "1.0", features = ["full_encoding"] }
 hashify =  { version = "0.3" }
 idna = "1.1"
-memchr = "2.7"
+memchr = "2.8"
 simdutf8 = "0.1.5"
-aws-lc-rs = { version = "1.18.2", optional = true }
-aws-lc-sys = { version = "0.47", optional = true, default-features = false }
-rsa = { version = "0.9.8", optional = true, features = ["getrandom"] }
+aws-lc-rs = { version = "1.20", optional = true, features = ["unstable"] }
+rsa = { version = "0.10", optional = true, features = ["pkcs1v15"] }
 ed25519-dalek = { version = "3", optional = true, features = ["pkcs8", "alloc"] }
 sha1 = { version = "0.11", optional = true }
 sha2 = { version = "0.11", optional = true }
@@ -56,12 +55,11 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "w
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 reqwest = { version = "0.13", default-features = false, features = ["json", "query"], optional = true }
 hickory-proto = { version = "0.26", optional = true, features = ["wasm-bindgen"] }
-getrandom = { version = "0.2", features = ["js"] }
 getrandom_v04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
 
 [dev-dependencies]
 tokio = { version = "1.54", features = ["net", "io-util", "time", "rt-multi-thread", "macros"] }
-testcontainers = "0.28"
+testcontainers = "0.29"
 tempfile = "3"
 criterion = { version = "0.8", default-features = false }
 

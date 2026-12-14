@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.17.3] - Unreleased
+
+### Changed
+- ML-DSA-44 on the `aws-lc-rs` backend now goes through the `aws-lc-rs` 1.20 context-string API (`PqdsaKeyPair::sign_with_context`, `PqdsaVerifier::verify_with_context`, behind its `unstable` feature) instead of calling `aws-lc-sys` directly; the `aws-lc-sys` dependency is gone.
+- Dependencies: `aws-lc-rs` 1.20, `rsa` 0.10, `memchr` 2.8, `testcontainers` 0.29 (dev). The `getrandom` 0.2 dependency on wasm32 is no longer needed and was removed.
+
 ## [0.17.2] - 2026-12-13
 
 ### Fixed
