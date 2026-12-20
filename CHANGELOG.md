@@ -2,11 +2,14 @@
 
 All notable changes to this project will be documented in this file. This project adheres to [Semantic Versioning](https://semver.org/).
 
-## [0.17.3] - Unreleased
+## [0.17.3] - 2026-12-20
 
 ### Changed
 - ML-DSA-44 on the `aws-lc-rs` backend now goes through the `aws-lc-rs` 1.20 context-string API (`PqdsaKeyPair::sign_with_context`, `PqdsaVerifier::verify_with_context`, behind its `unstable` feature) instead of calling `aws-lc-sys` directly; the `aws-lc-sys` dependency is gone.
 - Dependencies: `aws-lc-rs` 1.20, `rsa` 0.10, `memchr` 2.8, `testcontainers` 0.29 (dev). The `getrandom` 0.2 dependency on wasm32 is no longer needed and was removed.
+
+### Fixed
+- SPF: a macro with a zero digit transformer (`%{d0}`), with transformers or delimiters repeated or out of order (`%{dr2}`, `%{d.2}`, `%{drr}`), or without its closing `}` is a syntax error, so the record returns `permerror` (RFC 7208 Section 7); before, such macros were expanded (#78).
 
 ## [0.17.2] - 2026-12-13
 

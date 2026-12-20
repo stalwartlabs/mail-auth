@@ -825,30 +825,31 @@ impl SPFMacroParser for Iter<'_, u8> {
                             }
                         })
                         .ok_or(Error::Parse)?;
-                    let mut num_parts: u32 = 0;
-                    let mut reverse = false;
-                    let mut delimiters = 0;
+                    let mut next = self.next();
+                    let mut num_parts: Option<u32> = None;
+                    while let Some(&ch @ b'0'..=b'9') = next {
+                        num_parts = Some(
+                            num_parts
+                                .unwrap_or(0)
+                                .saturating_mul(10)
+                                .saturating_add((ch - b'0') as u32),
+                        );
+                        next = self.next();
+                    }
 
-                    while let Some(&ch) = self.next() {
-                        match ch {
-                            b'0'..=b'9' => {
-                                num_parts = num_parts
-                                    .saturating_mul(10)
-                                    .saturating_add((ch - b'0') as u32);
-                            }
-                            b'r' | b'R' => {
-                                reverse = true;
-                            }
-                            b'}' => {
-                                break;
-                            }
-                            b'.' | b'-' | b'+' | b',' | b'/' | b'_' | b'=' => {
-                                delimiters |= 1u64 << (ch - b'+');
-                            }
-                            _ => {
-                                return Err(Error::Parse);
-                            }
-                        }
+                    let reverse = matches!(next, Some(b'r' | b'R'));
+                    if reverse {
+                        next = self.next();
+                    }
+
+                    let mut delimiters = 0;
+                    while let Some(&ch @ (b'.' | b'-' | b'+' | b',' | b'/' | b'_' | b'=')) = next {
+                        delimiters |= 1u64 << (ch - b'+');
+                        next = self.next();
+                    }
+
+                    if next != Some(&b'}') || num_parts == Some(0) {
+                        return Err(Error::Parse);
                     }
 
                     if delimiters == 0 {
@@ -857,7 +858,7 @@ impl SPFMacroParser for Iter<'_, u8> {
 
                     macro_string.push(Macro::Variable {
                         letter,
-                        num_parts,
+                        num_parts: num_parts.unwrap_or(0),
                         reverse,
                         escape,
                         delimiters,

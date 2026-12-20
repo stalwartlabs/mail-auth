@@ -939,3 +939,52 @@ fn parse_spf_slash_in_domain_spec() {
         assert!(SpfRecord::parse(record.as_bytes()).is_err(), "{record}");
     }
 }
+
+// Macro transformers follow the RFC 7208 grammar: nonzero digits, then "r", then delimiters, then "}".
+#[test]
+fn parse_spf_macro_transformers() {
+    for (expand, num_parts, reverse, delimiters) in [
+        ("%{d}", 0, false, "."),
+        ("%{d2}", 2, false, "."),
+        ("%{d02}", 2, false, "."),
+        ("%{d10}", 10, false, "."),
+        ("%{d99999999999}", u32::MAX, false, "."),
+        ("%{dr}", 0, true, "."),
+        ("%{dR}", 0, true, "."),
+        ("%{d-}", 0, false, "-"),
+        ("%{d2r}", 2, true, "."),
+        ("%{d2-+}", 2, false, "-+"),
+        ("%{d2r.-+,/_=}", 2, true, ".-+,/_="),
+        ("%{dr--}", 0, true, "-"),
+    ] {
+        assert_eq!(
+            Macro::parse(expand.as_bytes()).unwrap_or_else(|err| panic!("{expand:?} : {err:?}")),
+            Macro::Variable {
+                letter: Variable::Domain,
+                num_parts,
+                reverse,
+                escape: false,
+                delimiters: delimiters
+                    .bytes()
+                    .fold(0, |mask, ch| mask | (1u64 << (ch - b'+'))),
+            },
+            "{expand}"
+        );
+    }
+
+    for expand in [
+        "%{d0}", "%{d00}", "%{d0r}", "%{d0-}", "%{dr2}", "%{d.2}", "%{d2.r3}", "%{d2r3}", "%{drr}",
+        "%{d.r}", "%{d-r-}", "%{", "%{d", "%{d2", "%{dr", "%{d.", "%{d x}",
+    ] {
+        assert!(Macro::parse(expand.as_bytes()).is_err(), "{expand}");
+        for record in [
+            format!("v=spf1 exists:{expand}"),
+            format!("v=spf1 a:{expand} -all"),
+            format!("v=spf1 a:{expand}/24 -all"),
+            format!("v=spf1 -all redirect={expand}"),
+            format!("v=spf1 -all unknown={expand}"),
+        ] {
+            assert!(SpfRecord::parse(record.as_bytes()).is_err(), "{record}");
+        }
+    }
+}
