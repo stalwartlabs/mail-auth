@@ -50,7 +50,7 @@ hickory-proto = { version = "0.26", optional = true }
 rand = { version = "0.10", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "webpki-roots", "http2", "json", "query"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "json", "query"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 reqwest = { version = "0.13", default-features = false, features = ["json", "query"], optional = true }
