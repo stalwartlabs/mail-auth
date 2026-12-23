@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.17.4] - Unreleased
+
+### Fixed
+- `dns-doh`: the `reqwest` dependency no longer asks for its `webpki-roots` feature, which `reqwest` 0.13.2 removed; before, Cargo held `reqwest` at 0.13.1, or failed when another dependency needed a newer one (#79).
+
 ## [0.17.3] - 2026-12-20
 
 ### Changed
