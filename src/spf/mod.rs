@@ -126,7 +126,8 @@ pub enum Mechanism {
         mask: u32,
     },
     /// `ip6:<ip6-network>[/<ip6-cidr>]`: matches when the client IP is in the
-    /// given IPv6 network (Section 5.6).
+    /// given IPv6 network (Section 5.6). IPv4 clients, also on IPv4-mapped IPv6
+    /// addresses, never match.
     Ip6 {
         /// Network address.
         addr: Ipv6Addr,

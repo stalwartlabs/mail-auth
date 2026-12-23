@@ -786,11 +786,10 @@ impl IpMask for IpAddr {
     }
 
     fn matches_ipv6_mask(&self, addr: &Ipv6Addr, mask: u128) -> bool {
-        u128::from_be_bytes(match &self {
-            IpAddr::V6(ip) => ip.octets(),
-            IpAddr::V4(ip) => ip.to_ipv6_mapped().octets(),
-        }) & mask
-            == u128::from_be_bytes(addr.octets()) & mask
+        match self {
+            IpAddr::V6(ip) => ip.matches_ipv6_mask(addr, mask),
+            IpAddr::V4(_) => false,
+        }
     }
 }
 
