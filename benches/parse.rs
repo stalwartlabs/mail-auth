@@ -5,7 +5,7 @@
  */
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-use mail_auth::{AuthenticatedMessage, dns::TxtRecordParser, spf::SpfRecord};
+use mail_auth::{AuthenticatedMessage, dmarc::DmarcRecord, dns::TxtRecordParser, spf::SpfRecord};
 use std::hint::black_box;
 
 const FIXTURES: [(&str, &str, bool); 3] = [
@@ -34,6 +34,18 @@ const SPF_RECORDS: [(&str, &str); 4] = [
     (
         "macro",
         "v=spf1 exists:%{ir}.%{l1r+-}._spf.%{d} a:%{d2}/24 redirect=_spf.%{d} exp=explain._spf.%{d}",
+    ),
+];
+
+const DMARC_RECORDS: [(&str, &str); 3] = [
+    ("short", "v=DMARC1; p=reject"),
+    (
+        "rua",
+        "v=DMARC1; p=quarantine; sp=reject; rua=mailto:dmarc-feedback@example.com; ruf=mailto:dmarc-failures@example.com; fo=1",
+    ),
+    (
+        "all-tags",
+        "v=DMARC1; p=reject; sp=quarantine; np=reject; adkim=s; aspf=r; fo=d:s; pct=100; ri=86400; t=n; psd=n; rua=mailto:a1b2c3d4@dmarc-reports.example.com,mailto:Postmaster@Example.org!10m; ruf=mailto:failures%2Bdmarc@example.net",
     ),
 ];
 
@@ -78,5 +90,16 @@ fn parse_spf(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, parse, parse_spf);
+fn parse_dmarc(c: &mut Criterion) {
+    let mut group = c.benchmark_group("parse/dmarc");
+    for (label, record) in DMARC_RECORDS {
+        group.throughput(Throughput::Bytes(record.len() as u64));
+        group.bench_function(label, |b| {
+            b.iter(|| DmarcRecord::parse(black_box(record.as_bytes())))
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, parse, parse_spf, parse_dmarc);
 criterion_main!(benches);

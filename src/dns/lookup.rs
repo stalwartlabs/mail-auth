@@ -37,10 +37,11 @@ impl MessageAuthenticator {
             .collect())
     }
 
-    /// Queries the TXT records of `key` and returns the first one that parses
-    /// as `T` (for example [`SpfRecord`](crate::spf::SpfRecord),
-    /// [`DmarcRecord`](crate::dmarc::DmarcRecord) or
-    /// [`TlsRptRecord`](crate::mta_sts::TlsRptRecord)).
+    /// Queries the TXT records of `key` and returns the one that
+    /// [`TxtRecordParser::parse_records`] selects for `T`: the first that
+    /// parses (for example [`SpfRecord`](crate::spf::SpfRecord) or
+    /// [`TlsRptRecord`](crate::mta_sts::TlsRptRecord)), unless the type has
+    /// its own rule, as [`DmarcRecord`](crate::dmarc::DmarcRecord) does.
     ///
     /// When `cache` is set, a cached entry for `T` is returned without
     /// querying, and the parse outcome (the record, or the parse error as
@@ -55,9 +56,10 @@ impl MessageAuthenticator {
     /// when the name has no records of this type, [`DnsError::Resolver`](crate::DnsError::Resolver)
     /// when the query fails, or [`Error::Parse`] when the name is not a valid
     /// DNS name.
-    /// When no record parses as `T`, returns the error of the last parse
-    /// attempt (usually [`DnsError::InvalidRecordType`](crate::DnsError::InvalidRecordType)),
-    /// or `InvalidRecordType` when the answer holds no TXT data.
+    /// When no record is selected, returns the error of `parse_records`:
+    /// usually [`DnsError::InvalidRecordType`](crate::DnsError::InvalidRecordType),
+    /// or [`DnsError::MultipleRecords`](crate::DnsError::MultipleRecords) for
+    /// types that allow only one record per name.
     pub async fn txt_lookup<T: TxtRecordParser + Into<TxtRecord> + UnwrapTxtRecord>(
         &self,
         key: impl ToFqdn,

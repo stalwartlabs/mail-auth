@@ -78,6 +78,10 @@ pub(crate) fn starts_with_dkim1_version(record: &[u8]) -> bool {
     leading_version_tag(record).is_some_and(is_dkim1_version)
 }
 
+pub(crate) fn starts_with_dmarc1_version(record: &[u8]) -> bool {
+    leading_version_tag(record) == Some(b"DMARC1")
+}
+
 fn leading_version_tag(record: &[u8]) -> Option<&[u8]> {
     let (name, rest) = record.trim_ascii_start().split_first()?;
     if !name.eq_ignore_ascii_case(&b'v') {
@@ -114,12 +118,12 @@ pub(crate) trait ItemParser: Sized {
 }
 
 #[inline(always)]
-fn split_tag_value(slice: &[u8]) -> (&[u8], &[u8]) {
+pub(crate) fn split_tag_value(slice: &[u8]) -> (&[u8], &[u8]) {
     split_value_at(slice, memchr(b';', slice))
 }
 
 #[inline(always)]
-fn split_value_at(slice: &[u8], end: Option<usize>) -> (&[u8], &[u8]) {
+pub(crate) fn split_value_at(slice: &[u8], end: Option<usize>) -> (&[u8], &[u8]) {
     match end {
         Some(pos) => (
             slice.get(..pos).unwrap_or(slice),

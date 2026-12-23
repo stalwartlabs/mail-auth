@@ -132,8 +132,11 @@ impl MessageAuthenticator {
     /// - Further Tree Walks to find the Organizational Domain of SPF and DKIM
     ///   identifiers under relaxed alignment.
     ///
-    /// A record without a valid `p` tag is treated as `p=none` when it has a
-    /// valid `rua` tag; otherwise DMARC does not apply.
+    /// A record without a valid `p` tag, or with an invalid `sp` or `np` tag,
+    /// is treated as `p=none` when it has a valid `rua` tag; otherwise DMARC
+    /// does not apply. Other tags with an invalid value take their default.
+    /// A name with several DMARC records, or whose record repeats a tag, is
+    /// treated as having none.
     ///
     /// The returned [`DmarcOutput`] carries per-mechanism results
     /// ([`DmarcOutput::spf_result`], [`DmarcOutput::dkim_result`]) and the
@@ -144,8 +147,8 @@ impl MessageAuthenticator {
     ///   an aligned pass.
     /// - [`DmarcResult::TempError`]: a transient DNS error prevented the
     ///   evaluation.
-    /// - [`DmarcResult::PermError`]: the DMARC record could not be
-    ///   retrieved.
+    /// - [`DmarcResult::PermError`]: the DNS cache returned an error that is
+    ///   neither transient nor about a missing or malformed record.
     /// - [`DmarcResult::None`]: DMARC does not apply to the message.
     ///
     /// # Example
@@ -433,7 +436,7 @@ impl MessageAuthenticator {
                 key.push_str(address_domain);
                 key.push('.');
                 match self.txt_lookup::<DmarcRecord>(&key, txt_cache).await {
-                    Ok(_) => true,
+                    Ok(_) | Err(Error::Dns(DnsError::MultipleRecords)) => true,
                     Err(err @ Error::Dns(DnsError::Resolver(_))) => return Err(err),
                     _ => false,
                 }
@@ -476,8 +479,14 @@ impl MessageAuthenticator {
                         break;
                     }
                 }
-                Err(Error::Dns(DnsError::RecordNotFound(_)))
-                | Err(Error::Dns(DnsError::InvalidRecordType)) => (),
+                Err(
+                    Error::Dns(
+                        DnsError::RecordNotFound(_)
+                        | DnsError::InvalidRecordType
+                        | DnsError::MultipleRecords,
+                    )
+                    | Error::Parse,
+                ) => (),
                 Err(err) => return Err(err),
             }
 

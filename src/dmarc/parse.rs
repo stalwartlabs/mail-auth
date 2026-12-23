@@ -8,19 +8,19 @@ use super::{Alignment, DmarcRecord, FailureOptions, Policy, Psd, Uri};
 use crate::DnsError;
 use crate::{
     Error,
-    parse::{N, T, TagParser, TagSet, TxtRecordParser, V, Y},
-    utf8::to_str_lossy,
+    parse::{
+        ItemParser, N, T, TagParser, TagSet, TxtRecordParser, V, Y, split_tag_value,
+        split_value_at, starts_with_dmarc1_version,
+    },
+    utf8::into_string_lossy,
 };
 use encodify::hex::decode_pair;
+use memchr::memchr;
 use std::slice::Iter;
 
 impl TxtRecordParser for DmarcRecord {
     fn parse(bytes: &[u8]) -> crate::Result<Self> {
-        let mut record = bytes.iter();
-        if record.key().unwrap_or(0) != V
-            || !record.match_bytes(b"DMARC1")
-            || !record.seek_tag_end()
-        {
+        if !starts_with_dmarc1_version(bytes) {
             return Err(Error::Dns(DnsError::InvalidRecordType));
         }
 
@@ -39,52 +39,66 @@ impl TxtRecordParser for DmarcRecord {
 
         let mut seen = TagSet::default();
         seen.insert(V);
+        let mut has_invalid_policy = false;
 
-        while let Some(key) = record.key() {
+        let (_, mut tags) = split_tag_value(bytes);
+        while !tags.is_empty() {
+            let (tag, rest) = split_tag_value(tags);
+            tags = rest;
+            let mut value = tag.iter();
+            let Some(key) = value.key() else {
+                continue;
+            };
             if !seen.insert(key) {
                 return Err(Error::Parse);
             }
             match key {
                 ADKIM => {
-                    dmarc.adkim = record.alignment()?;
+                    dmarc.adkim = value.alignment().unwrap_or(Alignment::Relaxed);
                 }
                 ASPF => {
-                    dmarc.aspf = record.alignment()?;
+                    dmarc.aspf = value.alignment().unwrap_or(Alignment::Relaxed);
                 }
                 FO => {
-                    dmarc.fo = record.report()?;
+                    dmarc.fo = value.report().unwrap_or(FailureOptions::All);
                 }
                 NP => {
-                    dmarc.np = record.policy()?;
+                    dmarc.np = value.policy();
+                    has_invalid_policy |= dmarc.np == Policy::Unspecified;
                 }
                 P => {
-                    dmarc.p = record.policy()?;
+                    dmarc.p = value.policy();
+                    has_invalid_policy |= dmarc.p == Policy::Unspecified;
                 }
                 RUA => {
-                    dmarc.rua = record.uris()?;
+                    dmarc.rua = value.uris();
                 }
                 RUF => {
-                    dmarc.ruf = record.uris()?;
+                    dmarc.ruf = value.uris();
                 }
                 SP => {
-                    dmarc.sp = record.policy()?;
+                    dmarc.sp = value.policy();
+                    has_invalid_policy |= dmarc.sp == Policy::Unspecified;
                 }
                 PSD => {
-                    dmarc.psd = match record.value() {
+                    dmarc.psd = match value.value() {
                         Y => Psd::Yes,
                         N => Psd::No,
                         _ => Psd::Default,
                     };
                 }
                 T => {
-                    dmarc.t = record.value() == Y;
+                    dmarc.t = value.value() == Y;
                 }
-                _ => {
-                    record.ignore();
-                }
+                _ => (),
             }
         }
 
+        if has_invalid_policy {
+            dmarc.p = Policy::Unspecified;
+            dmarc.sp = Policy::Unspecified;
+            dmarc.np = Policy::Unspecified;
+        }
         if dmarc.sp == Policy::Unspecified {
             dmarc.sp = dmarc.p;
         }
@@ -94,34 +108,41 @@ impl TxtRecordParser for DmarcRecord {
 
         Ok(dmarc)
     }
+
+    fn parse_records(records: &[Vec<u8>]) -> crate::Result<Self> {
+        let mut records = records
+            .iter()
+            .filter(|record| starts_with_dmarc1_version(record));
+        match (records.next(), records.next()) {
+            (Some(record), None) => Self::parse(record),
+            (Some(_), Some(_)) => Err(Error::Dns(DnsError::MultipleRecords)),
+            (None, _) => Err(Error::Dns(DnsError::InvalidRecordType)),
+        }
+    }
 }
 
-pub(crate) trait DMARCParser: Sized {
-    fn alignment(&mut self) -> crate::Result<Alignment>;
-    fn report(&mut self) -> crate::Result<FailureOptions>;
-    fn policy(&mut self) -> crate::Result<Policy>;
-    fn uris(&mut self) -> crate::Result<Vec<Uri>>;
+trait DMARCParser: Sized {
+    fn alignment(&mut self) -> Option<Alignment>;
+    fn report(&mut self) -> Option<FailureOptions>;
+    fn policy(&mut self) -> Policy;
+    fn uris(&mut self) -> Vec<Uri>;
 }
 
 impl DMARCParser for Iter<'_, u8> {
-    fn alignment(&mut self) -> crate::Result<Alignment> {
-        let a = match self.next_skip_whitespaces().unwrap_or(0) {
+    fn alignment(&mut self) -> Option<Alignment> {
+        let a = match self.next_skip_whitespaces()? {
             b'r' | b'R' => Alignment::Relaxed,
             b's' | b'S' => Alignment::Strict,
-            _ => return Err(Error::Parse),
+            _ => return None,
         };
-        if self.seek_tag_end() {
-            Ok(a)
-        } else {
-            Err(Error::Parse)
-        }
+        self.seek_tag_end().then_some(a)
     }
 
-    fn report(&mut self) -> crate::Result<FailureOptions> {
+    fn report(&mut self) -> Option<FailureOptions> {
         let mut r = FailureOptions::All;
 
         loop {
-            r = match self.next_skip_whitespaces().unwrap_or(0) {
+            r = match self.next_skip_whitespaces()? {
                 b'0' => FailureOptions::All,
                 b'1' => FailureOptions::Any,
                 b'd' | b'D' => {
@@ -138,146 +159,92 @@ impl DMARCParser for Iter<'_, u8> {
                         FailureOptions::Spf
                     }
                 }
-                _ => return Err(Error::Parse),
+                _ => return None,
             };
-            match self.next_skip_whitespaces().unwrap_or(0) {
-                b':' => (),
-                b';' | 0 => return Ok(r),
-                _ => return Err(Error::Parse),
+            match self.next_skip_whitespaces() {
+                Some(b':') => (),
+                None => return Some(r),
+                Some(_) => return None,
             }
         }
     }
 
-    fn policy(&mut self) -> crate::Result<Policy> {
+    fn policy(&mut self) -> Policy {
         let p = match self.next_skip_whitespaces().unwrap_or(0) {
             b'n' | b'N' if self.match_bytes(b"one") => Policy::None,
             b'q' | b'Q' if self.match_bytes(b"uarantine") => Policy::Quarantine,
             b'r' | b'R' if self.match_bytes(b"eject") => Policy::Reject,
-            _ => return Err(Error::Parse),
+            _ => return Policy::Unspecified,
         };
         if self.seek_tag_end() {
-            Ok(p)
+            p
         } else {
-            Err(Error::Parse)
+            Policy::Unspecified
         }
     }
 
-    #[allow(clippy::while_let_on_iterator)]
-    fn uris(&mut self) -> crate::Result<Vec<Uri>> {
+    fn uris(&mut self) -> Vec<Uri> {
         let mut uris = Vec::new();
-        let mut uri = Vec::with_capacity(16);
+        let mut list = self.as_slice();
+        while !list.is_empty() {
+            let (uri, rest) = split_value_at(list, memchr(b',', list));
+            list = rest;
+            uris.extend(Uri::parse(uri));
+        }
+        uris
+    }
+}
+
+impl ItemParser for Uri {
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let mut bytes = bytes.iter();
+        let mut uri = Vec::with_capacity(bytes.len());
         let mut found_uri = false;
         let mut found_at = false;
-        let mut size: usize = 0;
+        let mut max_size: usize = 0;
 
-        'outer: while let Some(&ch) = self.next() {
+        while let Some(&ch) = bytes.next() {
             match ch {
                 b'%' => {
-                    let mut hex1 = 0;
-
-                    while let Some(&ch) = self.next() {
-                        if ch.is_ascii_hexdigit() {
-                            if hex1 != 0 {
-                                if let Some(ch) = decode_pair(hex1, ch) {
-                                    match ch {
-                                        b'@' => {
-                                            found_at = true;
-                                            uri.push(ch);
-                                        }
-                                        _ => {
-                                            if !ch.is_ascii_whitespace() {
-                                                uri.push(ch);
-                                            }
-                                        }
-                                    }
-                                }
-                                break;
-                            } else {
-                                hex1 = ch;
-                            }
-                        } else if ch == b';' {
-                            break 'outer;
-                        } else if !ch.is_ascii_whitespace() {
-                            return Err(Error::Parse);
-                        }
+                    let mut digits = bytes.by_ref().filter(|ch| !ch.is_ascii_whitespace());
+                    let ch = decode_pair(*digits.next()?, *digits.next()?)?;
+                    if !ch.is_ascii_whitespace() {
+                        found_at |= ch == b'@';
+                        uri.push(ch);
                     }
                 }
                 b'!' => {
                     let mut has_digits = false;
                     let mut has_units = false;
 
-                    while let Some(&ch) = self.next() {
-                        match ch {
+                    for &ch in bytes.by_ref() {
+                        let unit: u64 = match ch {
                             b'0'..=b'9' if !has_units => {
-                                size =
-                                    (size.saturating_mul(10)).saturating_add((ch - b'0') as usize);
+                                max_size = max_size
+                                    .saturating_mul(10)
+                                    .saturating_add((ch - b'0') as usize);
                                 has_digits = true;
+                                continue;
                             }
-                            b'k' | b'K' if !has_units && has_digits => {
-                                size = size.saturating_mul(1024);
-                                has_units = true;
-                            }
-                            b'm' | b'M' if !has_units && has_digits => {
-                                size = size.saturating_mul(1024 * 1024);
-                                has_units = true;
-                            }
-                            b'g' | b'G' if !has_units && has_digits => {
-                                size = size.saturating_mul(1024 * 1024 * 1024);
-                                has_units = true;
-                            }
-                            b't' | b'T' if !has_units && has_digits => {
-                                size = usize::try_from(
-                                    (size as u64).saturating_mul(1024 * 1024 * 1024 * 1024),
-                                )
-                                .unwrap_or(usize::MAX);
-                                has_units = true;
-                            }
-                            b';' => {
-                                break 'outer;
-                            }
-                            b',' => {
-                                if !uri.is_empty() {
-                                    if found_uri && found_at {
-                                        uris.push(Uri {
-                                            uri: lowercase_uri(&uri),
-                                            max_size: size,
-                                        });
-                                    }
-                                    found_uri = false;
-                                    found_at = false;
-                                    uri.clear();
-                                }
-                                size = 0;
-                                break;
-                            }
-                            _ => {
-                                if !ch.is_ascii_whitespace() {
-                                    return Err(Error::Parse);
-                                }
-                            }
+                            b'k' | b'K' => 1024,
+                            b'm' | b'M' => 1024 * 1024,
+                            b'g' | b'G' => 1024 * 1024 * 1024,
+                            b't' | b'T' => 1024 * 1024 * 1024 * 1024,
+                            _ if ch.is_ascii_whitespace() => continue,
+                            _ => return None,
+                        };
+                        if has_units || !has_digits {
+                            return None;
                         }
+                        max_size = usize::try_from((max_size as u64).saturating_mul(unit))
+                            .unwrap_or(usize::MAX);
+                        has_units = true;
                     }
-                }
-                b',' => {
-                    if !uri.is_empty() {
-                        if found_uri && found_at {
-                            uris.push(Uri {
-                                uri: lowercase_uri(&uri),
-                                max_size: size,
-                            });
-                        }
-                        found_uri = false;
-                        found_at = false;
-                        uri.clear();
-                    }
-                    size = 0;
                 }
                 b':' if !found_uri => {
                     found_uri = uri.eq_ignore_ascii_case(b"mailto");
+                    found_at = false;
                     uri.clear();
-                }
-                b';' => {
-                    break;
                 }
                 b'@' => {
                     found_at = true;
@@ -286,7 +253,7 @@ impl DMARCParser for Iter<'_, u8> {
                 _ => {
                     if !ch.is_ascii_whitespace() {
                         uri.push(ch);
-                        let rest = self.as_slice();
+                        let rest = bytes.as_slice();
                         let table = if found_uri {
                             &URI_STOP_AFTER_SCHEME
                         } else {
@@ -296,23 +263,19 @@ impl DMARCParser for Iter<'_, u8> {
                             .iter()
                             .position(|&ch| table[ch as usize])
                             .unwrap_or(rest.len());
-                        if run_end != 0 {
-                            uri.extend_from_slice(rest.get(..run_end).unwrap_or_default());
-                            *self = rest.get(run_end..).unwrap_or_default().iter();
+                        if let Some((run, tail)) = rest.split_at_checked(run_end) {
+                            uri.extend_from_slice(run);
+                            bytes = tail.iter();
                         }
                     }
                 }
             }
         }
 
-        if !uri.is_empty() && found_uri && found_at {
-            uris.push(Uri {
-                uri: lowercase_uri(&uri),
-                max_size: size,
-            })
-        }
-
-        Ok(uris)
+        (found_uri && found_at).then(|| Uri {
+            uri: lowercase_uri(uri),
+            max_size,
+        })
     }
 }
 
@@ -325,15 +288,15 @@ const fn uri_stop_table(stop_colon: bool) -> [bool; 256] {
     while ch < 256 {
         table[ch] = matches!(
             ch as u8,
-            b'%' | b'!' | b',' | b';' | b'@' | b'\t' | b'\n' | b'\x0C' | b'\r' | b' '
+            b'%' | b'!' | b'@' | b'\t' | b'\n' | b'\x0C' | b'\r' | b' '
         ) || (stop_colon && ch as u8 == b':');
         ch += 1;
     }
     table
 }
 
-fn lowercase_uri(uri: &[u8]) -> String {
-    let mut value = to_str_lossy(uri).into_owned();
+fn lowercase_uri(uri: Vec<u8>) -> String {
+    let mut value = into_string_lossy(uri);
     if value.is_ascii() {
         value.make_ascii_lowercase();
         value
@@ -360,7 +323,7 @@ const PSD: u64 = (b'p' as u64) | ((b's' as u64) << 8) | ((b'd' as u64) << 16);
 #[cfg(test)]
 mod test {
     use crate::{
-        Error,
+        DnsError, Error,
         dmarc::{Alignment, DmarcRecord, FailureOptions, Policy, Psd, Uri},
         parse::TxtRecordParser,
     };
@@ -507,5 +470,116 @@ mod test {
                 "{record}"
             );
         }
+    }
+
+    #[test]
+    fn parse_dmarc_version() {
+        // RFC 9989 4.7: the version is the first tag and its value is case sensitive
+        for record in ["v=DMARC1", " V = DMARC1 ; p=none", "v=DMARC1;"] {
+            assert!(DmarcRecord::parse(record.as_bytes()).is_ok(), "{record}");
+        }
+        for record in [
+            "",
+            "v=dmarc1; p=reject",
+            "v=DMARC2; p=reject",
+            "v=DMARC1 p=reject",
+            "p=reject; v=DMARC1",
+            "v=spf1 -all",
+        ] {
+            assert_eq!(
+                DmarcRecord::parse(record.as_bytes()).map(|_| ()),
+                Err(Error::Dns(DnsError::InvalidRecordType)),
+                "{record}"
+            );
+        }
+    }
+
+    #[test]
+    fn dmarc_record_selection() {
+        // RFC 9989 4.10: other records are discarded, and so are several DMARC records
+        for (records, expected) in [
+            (
+                &["v=spf1 -all", "v=DMARC1; p=reject", "v=dmarc1; p=none"][..],
+                Ok(Policy::Reject),
+            ),
+            (
+                &["v=DMARC1; p=none", "v=DMARC1; p=reject"],
+                Err(Error::Dns(DnsError::MultipleRecords)),
+            ),
+            (
+                &["v=DMARC1; p=none", "v=DMARC1; p=none; p=none"],
+                Err(Error::Dns(DnsError::MultipleRecords)),
+            ),
+            (
+                &["v=spf1 -all"],
+                Err(Error::Dns(DnsError::InvalidRecordType)),
+            ),
+            (&[], Err(Error::Dns(DnsError::InvalidRecordType))),
+        ] {
+            let raw = records
+                .iter()
+                .map(|record| record.as_bytes().to_vec())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                DmarcRecord::parse_records(&raw).map(|record| record.p),
+                expected,
+                "{records:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_dmarc_invalid_policy() {
+        // RFC 9989 4.10.1: an invalid p, sp or np leaves the record without a policy
+        for record in [
+            "v=DMARC1; p=bogus; rua=mailto:d@example.com",
+            "v=DMARC1; p=; rua=mailto:d@example.com",
+            "v=DMARC1; p=rejected; sp=reject; rua=mailto:d@example.com",
+            "v=DMARC1; p=reject; sp=bogus; rua=mailto:d@example.com",
+            "v=DMARC1; p=reject; sp=reject; np=bogus; rua=mailto:d@example.com",
+        ] {
+            let parsed = DmarcRecord::parse(record.as_bytes()).unwrap();
+            assert_eq!(
+                [parsed.p, parsed.sp, parsed.np],
+                [Policy::Unspecified; 3],
+                "{record}"
+            );
+            assert_eq!(parsed.rua, [Uri::new("d@example.com", 0)], "{record}");
+        }
+    }
+
+    #[test]
+    fn parse_dmarc_invalid_tags() {
+        // RFC 9989 4.8: syntax errors in other tags fall back to the defaults
+        let expected = DmarcRecord::parse(b"v=DMARC1; p=reject").unwrap();
+        for record in [
+            "v=DMARC1; adkim=x; p=reject",
+            "v=DMARC1; adkim=; aspf=strict; p=reject",
+            "v=DMARC1; fo=x; p=reject",
+            "v=DMARC1; fo=1:; p=reject",
+            "v=DMARC1; t=yes; psd=maybe; p=reject",
+            "v=DMARC1; junk; p=reject",
+            "v=DMARC1; rua=https://example.com/report; p=reject",
+            "v=DMARC1; rua=mailto:d@example.com!10x; p=reject",
+            "v=DMARC1; ruf=mailto:d%zz@example.com; p=reject",
+            "v=DMARC1; rua=mailto:d@example.com%4; p=reject",
+            "v=DMARC1; rua=mailto:d@example.com%; p=reject",
+            "v=DMARC1; rua=x@:mailto:; p=reject",
+        ] {
+            assert_eq!(
+                DmarcRecord::parse(record.as_bytes()).as_ref(),
+                Ok(&expected),
+                "{record}"
+            );
+        }
+        // Valid URIs next to an invalid one are kept
+        assert_eq!(
+            DmarcRecord::parse(
+                b"v=DMARC1; p=none; rua=mailto:a@x.org!1 m!, mailto:%zz@x.org, mailto:c@x.org%4, mailto:b%40x.org!1t"
+            )
+            .unwrap()
+            .rua,
+            [Uri::new("b@x.org", 1024 * 1024 * 1024 * 1024)]
+        );
     }
 }

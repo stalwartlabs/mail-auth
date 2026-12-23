@@ -7,6 +7,8 @@ All notable changes to this project will be documented in this file. This projec
 ### Fixed
 - SPF: an `ip6` mechanism no longer matches IPv4 clients (RFC 7208 Section 5); before, they were compared as IPv4-mapped IPv6 addresses, so `ip6:::/0` matched every IPv4 client. Thanks to Zhaoyang Li and Xiang Li (AOSP Lab, Nankai University) for reporting.
 - `dns-doh`: the `reqwest` dependency no longer asks for its `webpki-roots` feature, which `reqwest` 0.13.2 removed; before, Cargo held `reqwest` at 0.13.1, or failed when another dependency needed a newer one (#79).
+- DMARC: a record whose version is not exactly `DMARC1` (such as `v=dmarc1`) is ignored, and so are all the records of a name that publishes several (RFC 9989 Sections 4.7 and 4.10); before, the first one in the DNS answer was applied (#81).
+- DMARC: an invalid tag value no longer makes the result `permerror` (RFC 9989 Sections 4.8 and 4.10.1). A record with an invalid `p`, `sp` or `np` counts as `p=none` if it has a valid `rua`, otherwise DMARC does not apply; other invalid tags take their default, and invalid URIs are left out. A record that repeats a tag is skipped, so it no longer hides a valid record at another name (#82). For the records that authorize external report destinations, the version must also be exactly `DMARC1`, an invalid tag value no longer prevents the authorization, and several records still authorize.
 
 ## [0.17.3] - 2026-12-20
 

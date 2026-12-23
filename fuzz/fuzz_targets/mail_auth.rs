@@ -62,7 +62,11 @@ fuzz_target!(|data: &[u8]| {
     AtpsRecord::parse(&data_txt).ok();
 
     DmarcRecord::parse(data).ok();
-    DmarcRecord::parse(&data_txt).ok();
+    let dmarc = [b"v=DMARC1;", data].concat();
+    let dmarc_txt = [b"v=DMARC1;", data_txt.as_slice()].concat();
+    DmarcRecord::parse(&dmarc).ok();
+    DmarcRecord::parse(&dmarc_txt).ok();
+    DmarcRecord::parse_records(&[data.to_vec(), dmarc_txt]).ok();
 
     SpfRecord::parse(data).ok();
     SpfRecord::parse(&data_txt).ok();

@@ -52,7 +52,8 @@ pub struct DmarcRecord {
     /// `np=`: policy for non-existent subdomains; defaults to `sp`.
     pub np: Policy,
     /// `p=`: policy for the domain itself; [`Policy::Unspecified`] when the
-    /// tag is missing.
+    /// tag is missing. When `p`, `sp` or `np` has an invalid value, all three
+    /// are `Unspecified` (RFC 9989, Section 4.10.1).
     pub p: Policy,
     /// `psd=`: whether the domain is a Public Suffix Domain.
     pub psd: Psd,
@@ -133,7 +134,8 @@ pub enum Policy {
     Quarantine,
     /// `reject`: reject failing mail.
     Reject,
-    /// The tag is absent. Displays as `none`.
+    /// The tag is absent, or the record has an invalid policy tag. Displays
+    /// as `none`.
     #[default]
     Unspecified,
 }

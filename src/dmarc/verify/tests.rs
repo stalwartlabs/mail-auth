@@ -230,6 +230,154 @@ async fn dmarc_policy_discovery() {
 }
 
 #[tokio::test]
+async fn dmarc_invalid_records() {
+    let resolver = MessageAuthenticator::new_system_conf().unwrap();
+    let expires = Instant::now() + Duration::new(3200, 0);
+    let fail = DmarcResult::Fail(Error::NotAligned);
+
+    for (author, records, expect, policy, rua) in [
+        // Several DMARC records at one name are all discarded, whatever their order
+        (
+            "example.com",
+            &[(
+                "example.com",
+                &["v=DMARC1; p=none", "v=DMARC1; p=reject"][..],
+            )][..],
+            DmarcResult::None,
+            Policy::None,
+            None,
+        ),
+        (
+            "example.com",
+            &[("example.com", &["v=DMARC1; p=reject", "v=DMARC1; p=none"])],
+            DmarcResult::None,
+            Policy::None,
+            None,
+        ),
+        // The walk goes on past a name whose records are discarded
+        (
+            "sub.example.com",
+            &[
+                ("sub.example.com", &["v=DMARC1; p=none", "v=DMARC1; p=none"]),
+                ("example.com", &["v=DMARC1; p=reject; rua=mailto:d@x.org"]),
+            ],
+            fail.clone(),
+            Policy::Reject,
+            Some("d@x.org"),
+        ),
+        (
+            "sub.example.com",
+            &[
+                ("sub.example.com", &["v=DMARC1; p=none; p=none"]),
+                ("example.com", &["v=DMARC1; p=reject; rua=mailto:d@x.org"]),
+            ],
+            fail.clone(),
+            Policy::Reject,
+            Some("d@x.org"),
+        ),
+        (
+            "example.com",
+            &[("example.com", &["v=dmarc1; p=reject"])],
+            DmarcResult::None,
+            Policy::None,
+            None,
+        ),
+        // An invalid policy is p=none with a rua, and no DMARC without one
+        (
+            "example.com",
+            &[("example.com", &["v=DMARC1; p=bogus; rua=mailto:d@x.org"])],
+            fail.clone(),
+            Policy::None,
+            Some("d@x.org"),
+        ),
+        (
+            "example.com",
+            &[("example.com", &["v=DMARC1; p=bogus"])],
+            DmarcResult::None,
+            Policy::None,
+            None,
+        ),
+        (
+            "ghost.example.com",
+            &[(
+                "example.com",
+                &["v=DMARC1; p=reject; np=bogus; rua=mailto:d@x.org"],
+            )],
+            fail.clone(),
+            Policy::None,
+            Some("d@x.org"),
+        ),
+        (
+            "example.com",
+            &[(
+                "example.com",
+                &["v=DMARC1; p=reject; adkim=x; rua=mailto:d@x.org"],
+            )],
+            fail.clone(),
+            Policy::Reject,
+            Some("d@x.org"),
+        ),
+        // An invalid record above the Author Domain leaves its own record in force
+        (
+            "sub.example.com",
+            &[
+                (
+                    "sub.example.com",
+                    &["v=DMARC1; p=reject; rua=mailto:d@x.org"],
+                ),
+                ("example.com", &["v=DMARC1; p=bogus"]),
+            ],
+            fail.clone(),
+            Policy::Reject,
+            Some("d@x.org"),
+        ),
+        (
+            "sub.example.com",
+            &[
+                (
+                    "sub.example.com",
+                    &["v=DMARC1; p=reject; rua=mailto:d@x.org"],
+                ),
+                ("example.com", &["v=DMARC1; p=reject; p=none"]),
+            ],
+            fail,
+            Policy::Reject,
+            Some("d@x.org"),
+        ),
+    ] {
+        let caches = DummyCaches::new();
+        for (name, records) in records {
+            let raw = records
+                .iter()
+                .map(|record| record.as_bytes().to_vec())
+                .collect::<Vec<_>>();
+            caches.txt_add(
+                format!("_dmarc.{name}."),
+                DmarcRecord::parse_records(&raw),
+                expires,
+            );
+        }
+        let result = verify_aligned(
+            &resolver,
+            &caches,
+            &format!("hello@{author}"),
+            "other.example.net",
+        )
+        .await;
+        assert_eq!(result.result(), expect, "{author} {records:?}");
+        assert_eq!(result.policy(), policy, "{author} {records:?}");
+        assert_eq!(
+            result
+                .record()
+                .and_then(|record| record.rua().first())
+                .map(|uri| uri.uri()),
+            rua,
+            "{author} {records:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn dmarc_verify_temp_errors() {
     let resolver = MessageAuthenticator::new_system_conf().unwrap();
     let caches = DummyCaches::new();
@@ -547,10 +695,16 @@ async fn dmarc_verify_dkim2() {
 
 #[tokio::test]
 async fn dmarc_verify_report_address() {
+    // RFC 9990 4: one or more v=DMARC1 records authorize the destination
     let resolver = MessageAuthenticator::new_system_conf().unwrap();
     let caches = DummyCaches::new().with_txt(
         "example.org._report._dmarc.external.org.",
-        DmarcRecord::parse(b"v=DMARC1").unwrap(),
+        DmarcRecord::parse_records(&[b"v=DMARC1".to_vec(), b"v=DMARC1;".to_vec()]),
+        Instant::now() + Duration::new(3200, 0),
+    );
+    caches.txt_add(
+        "example.org._report._dmarc.other.org.",
+        DmarcRecord::parse_records(&[b"v=dmarc1".to_vec()]),
         Instant::now() + Duration::new(3200, 0),
     );
     let uris = vec![
