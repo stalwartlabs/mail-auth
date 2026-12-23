@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.17.4] - Unreleased
+
+### Fixed
+- SPF: an `ip6` mechanism no longer matches IPv4 clients (RFC 7208 Section 5); before, they were compared as IPv4-mapped IPv6 addresses, so `ip6:::/0` matched every IPv4 client. Thanks to Zhaoyang Li and Xiang Li (AOSP Lab, Nankai University) for reporting.
+
 ## [0.17.3] - 2026-12-20
 
 ### Changed

@@ -51,7 +51,11 @@ tests:
   - domain: test.org
     sender: sender@test.org
     ip: 10.1.2.3
-    expect: pass
+    expect: fail
+  - domain: test.org
+    sender: sender@test.org
+    ip: ::ffff:10.1.2.3
+    expect: fail
   - domain: test.org
     sender: sender@test.org
     ip: ABCD:EF01:2345:6789:ABCD:EF01:2345:6787
@@ -59,4 +63,36 @@ tests:
   - domain: test.org
     sender: sender@test.org
     ip: AAAA::1
+    expect: fail
+
+---
+name: IPv4 clients never match ip6 (RFC 7208 5)
+records:
+  spf: any.example.com v=spf1 ip6:::/0 -all
+  spf: negated.example.com v=spf1 -ip6:::ffff:10.199.0.0/120 +all
+  spf: both.example.com v=spf1 ip6:::/0 ip4:10.199.0.0/24 -all
+tests:
+  - domain: mail.example.com
+    sender: foo@any.example.com
+    ip: 10.199.0.11
+    expect: fail
+  - domain: mail.example.com
+    sender: foo@any.example.com
+    ip: ::ffff:10.199.0.11
+    expect: fail
+  - domain: mail.example.com
+    sender: foo@any.example.com
+    ip: 2001:db8::1
+    expect: pass
+  - domain: mail.example.com
+    sender: foo@negated.example.com
+    ip: 10.199.0.11
+    expect: pass
+  - domain: mail.example.com
+    sender: foo@both.example.com
+    ip: 10.199.0.11
+    expect: pass
+  - domain: mail.example.com
+    sender: foo@both.example.com
+    ip: 10.199.1.11
     expect: fail
