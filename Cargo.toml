@@ -20,7 +20,7 @@ default = ["aws-lc-rs", "dns-hickory", "rustls-platform-verifier"]
 aws-lc-rs = ["dep:aws-lc-rs", "dns-hickory", "hickory-resolver/tls-aws-lc-rs", "hickory-resolver/dnssec-aws-lc-rs"]
 rust-crypto = ["rsa", "rand", "ed25519-dalek", "sha1", "sha2", "ml-dsa"]
 generate = ["rsa", "rand"]
-dns-hickory = ["dep:hickory-resolver"]
+dns-hickory = ["dep:hickory-resolver", "dep:once_cell"]
 rustls-platform-verifier = ["dns-hickory", "hickory-resolver/rustls-platform-verifier"]
 webpki-roots = ["dns-hickory", "hickory-resolver/webpki-roots"]
 dns-doh = ["dep:reqwest", "dep:web-time", "dep:hickory-proto"]
@@ -48,6 +48,7 @@ similar = "3"
 hickory-resolver = { version = "0.26", optional = true }
 hickory-proto = { version = "0.26", optional = true }
 rand = { version = "0.10", optional = true }
+once_cell = { version = "1.20", default-features = false, features = ["std"], optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "json", "query"], optional = true }

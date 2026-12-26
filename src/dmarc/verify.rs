@@ -198,7 +198,6 @@ impl MessageAuthenticator {
         let dkim_output = params.input.dkim_output;
         let dkim2_output = params.input.dkim2_output;
         let mail_from_domain = to_a_label(params.input.mail_from_domain);
-        let mail_from_domain = mail_from_domain.as_ref();
         let spf_output = params.input.spf_output;
         let cache_txt = params.txt_cache();
         let cache_ipv4 = params.ipv4_cache();
@@ -217,25 +216,10 @@ impl MessageAuthenticator {
                     .with_spf_result(err);
             }
         };
-        if walk.is_empty() {
+        let is_author_record = walk.start.is_some();
+        let Some((author_org, record)) = walk.into_policy(rfc5322_from_domain) else {
             return DmarcOutput::default().with_domain(rfc5322_from_domain);
-        }
-
-        let author_org =
-            organizational_domain(&walk, rfc5322_from_domain).unwrap_or(rfc5322_from_domain);
-
-        let (record, is_author_record) =
-            if let Some((_, record)) = walk.iter().find(|(name, _)| *name == rfc5322_from_domain) {
-                (record, true)
-            } else if let Some((_, record)) = walk
-                .iter()
-                .find(|(name, _)| *name == author_org)
-                .or_else(|| walk.last())
-            {
-                (record, false)
-            } else {
-                return DmarcOutput::default().with_domain(rfc5322_from_domain);
-            };
+        };
 
         let mut policy = if record.p == Policy::Unspecified {
             if record.rua.is_empty() {
@@ -295,21 +279,20 @@ impl MessageAuthenticator {
                         _ => None,
                     })
             }))
-            .map(|(d, temp_error)| (to_a_label(d), temp_error))
-            .collect::<Vec<_>>();
+            .map(|(d, temp_error)| (to_a_label(d), temp_error));
 
-        let mut org_memo: Vec<(&str, &str)> = vec![(rfc5322_from_domain, author_org)];
+        let mut memo = Vec::new();
 
         if matches!(spf_output.result, SpfResult::Pass | SpfResult::TempError) {
             let spf_pass = spf_output.result == SpfResult::Pass;
             output.spf_result = match self
                 .is_aligned(
-                    mail_from_domain,
+                    &mail_from_domain,
                     rfc5322_from_domain,
                     author_org,
                     aspf,
                     cache_txt,
-                    &mut org_memo,
+                    &mut memo,
                 )
                 .await
             {
@@ -323,28 +306,28 @@ impl MessageAuthenticator {
 
         let mut has_dkim_pass = false;
         let mut dkim_temp_error = None;
-        for (d, temp_error) in &dkim_signatures {
+        for (d, temp_error) in dkim_signatures {
             if temp_error.is_some() && dkim_temp_error.is_some() {
                 continue;
             }
             has_dkim_pass |= temp_error.is_none();
             match self
                 .is_aligned(
-                    d.as_ref(),
+                    &d,
                     rfc5322_from_domain,
                     author_org,
                     adkim,
                     cache_txt,
-                    &mut org_memo,
+                    &mut memo,
                 )
                 .await
             {
                 Ok(true) => match temp_error {
                     None => {
                         output.dkim_result = DmarcResult::Pass;
-                        return output.with_record(Arc::clone(record));
+                        return output.with_record(record);
                     }
-                    Some(err) => dkim_temp_error = Some((*err).clone()),
+                    Some(err) => dkim_temp_error = Some(err.clone()),
                 },
                 Ok(false) => (),
                 Err(err) => {
@@ -361,7 +344,7 @@ impl MessageAuthenticator {
             DmarcResult::None
         };
 
-        output.with_record(Arc::clone(record))
+        output.with_record(record)
     }
 
     /// Returns the reporting addresses that are authorized to receive DMARC
@@ -450,31 +433,35 @@ impl MessageAuthenticator {
     }
 
     /// Performs a DNS Tree Walk (RFC 9989 Section 4.10) starting at `domain`
-    /// and returns every valid DMARC Policy Record found from the starting
-    /// point (longest name) up to the top-level domain (shortest name).
+    /// and returns the valid DMARC Policy Records found up to the top-level
+    /// domain that policy discovery needs.
     async fn dmarc_tree_walk<'x>(
         &self,
         domain: &'x str,
         txt_cache: Option<&impl ResolverCache<Box<str>, TxtRecord>>,
-    ) -> crate::Result<Vec<(&'x str, Arc<DmarcRecord>)>> {
-        let total = domain.split('.').filter(|l| !l.is_empty()).count();
-        let mut found = Vec::new();
-        if total < 2 {
-            return Ok(found);
+    ) -> crate::Result<TreeWalk<'x>> {
+        let mut count = domain.split('.').filter(|l| !l.is_empty()).count();
+        let mut walk = TreeWalk::default();
+        if count < 2 {
+            return Ok(walk);
         }
 
-        let mut count = total;
+        let mut name = domain;
         let mut key = String::with_capacity(domain.len() + DMARC_PREFIX.len() + 1);
         loop {
-            let name = drop_leftmost_labels(domain, total - count);
             key.clear();
             key.push_str(DMARC_PREFIX);
             key.push_str(name);
             key.push('.');
             match self.txt_lookup::<DmarcRecord>(&key, txt_cache).await {
-                Ok(dmarc) => {
-                    let stop = matches!(dmarc.psd, Psd::Yes | Psd::No);
-                    found.push((name, dmarc));
+                Ok(record) => {
+                    let stop = matches!(record.psd, Psd::Yes | Psd::No);
+                    let found = FoundRecord { name, record };
+                    if name == domain {
+                        walk.start = Some(found);
+                    } else {
+                        walk.previous = walk.last.replace(found);
+                    }
                     if stop {
                         break;
                     }
@@ -493,10 +480,12 @@ impl MessageAuthenticator {
             if count == 1 {
                 break;
             }
-            count = if count >= 8 { 7 } else { count - 1 };
+            let next = if count >= 8 { 7 } else { count - 1 };
+            name = drop_leftmost_labels(name, count - next);
+            count = next;
         }
 
-        Ok(found)
+        Ok(walk)
     }
 
     /// Determines whether `domain` exists in the DNS per RFC 8020.
@@ -516,59 +505,76 @@ impl MessageAuthenticator {
 
     async fn is_aligned<'x>(
         &self,
-        domain: &'x str,
-        author_domain: &'x str,
-        author_org: &'x str,
+        domain: &Cow<'x, str>,
+        author_domain: &str,
+        author_org: &str,
         alignment: Alignment,
         txt_cache: Option<&impl ResolverCache<Box<str>, TxtRecord>>,
-        memo: &mut Vec<(&'x str, &'x str)>,
+        memo: &mut Vec<(Cow<'x, str>, bool)>,
     ) -> crate::Result<bool> {
-        Ok(domain == author_domain
-            || (alignment == Alignment::Relaxed
-                && domain
-                    .strip_suffix(author_org)
-                    .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
-                && self
-                    .organizational_domain_of(domain, txt_cache, memo)
-                    .await?
-                    == author_org))
-    }
-
-    /// Determines the Organizational Domain of `domain` via a DNS Tree Walk (RFC 9989 Section 4.10.2).
-    async fn organizational_domain_of<'x>(
-        &self,
-        domain: &'x str,
-        txt_cache: Option<&impl ResolverCache<Box<str>, TxtRecord>>,
-        memo: &mut Vec<(&'x str, &'x str)>,
-    ) -> crate::Result<&'x str> {
-        if let Some(&(_, org)) = memo.iter().find(|(d, _)| *d == domain) {
-            return Ok(org);
+        if domain == author_domain {
+            return Ok(true);
+        } else if alignment != Alignment::Relaxed
+            || !domain
+                .strip_suffix(author_org)
+                .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
+        {
+            return Ok(false);
+        } else if let Some((_, is_aligned)) = memo.iter().find(|(known, _)| known == domain) {
+            return Ok(*is_aligned);
         }
-        let org = match self.dmarc_tree_walk(domain, txt_cache).await {
-            Ok(walk) => organizational_domain(&walk, domain).unwrap_or(domain),
+        let organizational_domain = match self.dmarc_tree_walk(domain, txt_cache).await {
+            Ok(walk) => walk
+                .last_found()
+                .map_or(domain.as_ref(), |last| last.organizational_domain(domain)),
             Err(err @ Error::Dns(DnsError::Resolver(_))) => return Err(err),
             Err(_) => domain,
         };
-        memo.push((domain, org));
-        Ok(org)
+        let is_aligned = organizational_domain == author_org;
+        memo.push((domain.clone(), is_aligned));
+        Ok(is_aligned)
     }
 }
 
-/// Selects the Organizational Domain from the set of DMARC Policy Records
-/// retrieved by a Tree Walk (RFC 9989 Section 4.10.2). The `walk` is ordered
-/// from the longest name (the starting domain) to the shortest.
-fn organizational_domain<'x>(
-    walk: &[(&'x str, Arc<DmarcRecord>)],
-    start: &'x str,
-) -> Option<&'x str> {
-    for (name, record) in walk {
-        match record.psd {
-            Psd::No => return Some(name),
-            Psd::Yes if *name != start => return Some(one_label_below(name, start)),
-            _ => {}
+#[derive(Default)]
+struct TreeWalk<'x> {
+    start: Option<FoundRecord<'x>>,
+    previous: Option<FoundRecord<'x>>,
+    last: Option<FoundRecord<'x>>,
+}
+
+impl<'x> TreeWalk<'x> {
+    fn last_found(&self) -> Option<&FoundRecord<'x>> {
+        self.last.as_ref().or(self.start.as_ref())
+    }
+
+    /// Returns the Organizational Domain of `domain`, where the walk started,
+    /// and the record that applies to it (RFC 9989 Section 4.10.1).
+    fn into_policy(self, domain: &'x str) -> Option<(&'x str, Arc<DmarcRecord>)> {
+        let organization = self.last_found()?.organizational_domain(domain);
+        let found = self
+            .start
+            .or(self.previous.filter(|found| found.name == organization))
+            .or(self.last)?;
+        Some((organization, found.record))
+    }
+}
+
+struct FoundRecord<'x> {
+    name: &'x str,
+    record: Arc<DmarcRecord>,
+}
+
+impl<'x> FoundRecord<'x> {
+    /// Selects the Organizational Domain of `start` from the last record
+    /// retrieved by its Tree Walk (RFC 9989 Section 4.10.2).
+    fn organizational_domain(&self, start: &'x str) -> &'x str {
+        if self.record.psd == Psd::Yes && self.name != start {
+            one_label_below(self.name, start)
+        } else {
+            self.name
         }
     }
-    walk.last().map(|(name, _)| *name)
 }
 
 /// Returns the domain one label below `psd_name` on the path toward `start`.

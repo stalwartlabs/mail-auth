@@ -10,7 +10,12 @@
 //! DNS-over-TLS (RFC 7858).
 
 use super::{DnsEntry, QueryError, QueryResult};
-use crate::{Error, Instant, MessageAuthenticator, authenticator::DEFAULT_MAX_NEGATIVE_TTL};
+use crate::{
+    Error, Instant, MessageAuthenticator,
+    authenticator::{
+        DEFAULT_MAX_DKIM2_LOOKUP_TIME, DEFAULT_MAX_DKIM2_RECREATED_BODY, DEFAULT_MAX_NEGATIVE_TTL,
+    },
+};
 use hickory_resolver::{
     TokioResolver,
     config::{CLOUDFLARE, GOOGLE, QUAD9, ResolverConfig, ResolverOpts},
@@ -110,6 +115,8 @@ impl MessageAuthenticator {
                 .with_options(options)
                 .build()?,
             max_negative_ttl: DEFAULT_MAX_NEGATIVE_TTL,
+            max_dkim2_recreated_body: DEFAULT_MAX_DKIM2_RECREATED_BODY,
+            max_dkim2_lookup_time: DEFAULT_MAX_DKIM2_LOOKUP_TIME,
         })
     }
 

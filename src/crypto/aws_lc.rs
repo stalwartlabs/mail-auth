@@ -7,8 +7,8 @@
 //! Signing and verification keys backed by `aws-lc-rs`.
 
 use super::{
-    Algorithm, CryptoError, ED25519_PUBLIC_KEY_LEN, HashContext, HashImpl, HashOutput,
-    MLDSA44_MESSAGE_CAPACITY, Sha1, Sha256, Sha512, SigningKey, VerifyingKey,
+    Algorithm, CryptoError, ED25519_PUBLIC_KEY_LEN, HashContext, HashImpl, HashOutput, HeaderInput,
+    MLDSA44_MESSAGE_CAPACITY, Sha1, Sha256, Sha512, SigningKey, VerifyingKey, buffered_digest,
     mldsa::{self, CONTEXT, SIGNATURE_LEN, Seed, library_error},
     rsa_private_key_heap_size,
 };
@@ -18,12 +18,13 @@ use crate::{
     headers::{Writable, Writer},
 };
 use aws_lc_rs::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY, SHA256, SHA512};
+use aws_lc_rs::error::Unspecified;
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{
     ED25519, Ed25519KeyPair, KeyPair, ML_DSA_44, ML_DSA_44_SIGNING, ParsedPublicKey, PqdsaKeyPair,
     PqdsaVerifier, RSA_PKCS1_1024_8192_SHA1_FOR_LEGACY_USE_ONLY,
     RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY, RSA_PKCS1_SHA256, RsaKeyPair,
-    UnparsedPublicKey,
+    UnparsedPublicKey, VerificationAlgorithm,
 };
 use rustls_pki_types::{PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, pem::PemObject};
 use std::marker::PhantomData;
@@ -31,6 +32,12 @@ use std::marker::PhantomData;
 const ED25519_PRIVATE_KEY_HEAP_SIZE: usize = 112;
 const MLDSA44_PRIVATE_KEY_HEAP_SIZE: usize = 4096;
 const MLDSA44_PUBLIC_KEY_HEAP_SIZE: usize = 1600;
+
+const fn parsed_rsa_public_key_heap_size(modulus_len: usize) -> usize {
+    const BASE: usize = 640;
+    const PER_MODULUS_BYTE: usize = 4;
+    BASE + PER_MODULUS_BYTE * modulus_len
+}
 
 /// An RSA private key for `rsa-sha256` signing (RFC 6376 Section 3.3.2).
 ///
@@ -233,9 +240,8 @@ impl SigningKey for Ed25519Key {
     type Hasher = Sha256;
 
     fn sign(&self, input: impl Writable) -> Result<Vec<u8>> {
-        let mut data = Sha256::hasher();
-        input.write(&mut data);
-        Ok(self.inner.sign(data.complete().as_ref()).as_ref().to_vec())
+        let hash = self.hash(input);
+        Ok(self.inner.sign(hash.as_ref()).as_ref().to_vec())
     }
 
     fn algorithm(&self) -> Algorithm {
@@ -247,17 +253,55 @@ impl SigningKey for Ed25519Key {
     }
 }
 
-pub(crate) struct RsaPublicKey {
-    key: Vec<u8>,
+pub(crate) enum RsaPublicKey {
+    Parsed(ParsedPublicKey),
+    Malformed(Box<[u8]>),
 }
 
 impl RsaPublicKey {
     pub(crate) fn verifying_key_from_bytes(
         bytes: &[u8],
     ) -> Result<Box<dyn VerifyingKey + Send + Sync>> {
-        Ok(Box::new(Self {
-            key: try_strip_rsa_prefix(bytes).unwrap_or(bytes).to_vec(),
-        }))
+        let der = try_strip_rsa_prefix(bytes).unwrap_or(bytes);
+        Ok(Box::new(
+            ParsedPublicKey::new(&RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY, der)
+                .map_or_else(|_| Self::Malformed(der.into()), Self::Parsed),
+        ))
+    }
+
+    fn der(&self) -> &[u8] {
+        match self {
+            Self::Parsed(key) => key.as_ref(),
+            Self::Malformed(der) => der,
+        }
+    }
+
+    fn verify_input(
+        &self,
+        input: impl Writable,
+        signature: &[u8],
+        algorithm: Algorithm,
+    ) -> Result<()> {
+        let hash = match algorithm {
+            Algorithm::RsaSha256 => Sha256::digest(input),
+            Algorithm::RsaSha1 => Sha1::digest(input),
+            Algorithm::Ed25519Sha256 | Algorithm::MlDsa44 => {
+                return Err(Error::Crypto(CryptoError::IncompatibleAlgorithms));
+            }
+        };
+        let HashOutput::Digest(digest) = &hash;
+        match self {
+            Self::Parsed(key) if algorithm == Algorithm::RsaSha256 => {
+                key.verify_digest_sig(digest, signature)
+            }
+            Self::Parsed(key) => RSA_PKCS1_1024_8192_SHA1_FOR_LEGACY_USE_ONLY.verify_digest_sig(
+                key.as_ref(),
+                digest,
+                signature,
+            ),
+            Self::Malformed(_) => Err(Unspecified),
+        }
+        .map_err(|_| Error::Crypto(CryptoError::FailedVerification))
     }
 }
 
@@ -335,54 +379,27 @@ impl VerifyingKey for RsaPublicKey {
         canonicalization: Canonicalization,
         algorithm: Algorithm,
     ) -> Result<()> {
-        let mut data = Vec::with_capacity(256);
-        canonicalization.canonicalize_headers(headers, &mut data);
-
-        match algorithm {
-            Algorithm::RsaSha256 => UnparsedPublicKey::new(
-                &RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY,
-                self.key.as_slice(),
-            )
-            .verify(&data, signature)
-            .map_err(|_| Error::Crypto(CryptoError::FailedVerification)),
-            Algorithm::RsaSha1 => UnparsedPublicKey::new(
-                &RSA_PKCS1_1024_8192_SHA1_FOR_LEGACY_USE_ONLY,
-                self.key.as_slice(),
-            )
-            .verify(&data, signature)
-            .map_err(|_| Error::Crypto(CryptoError::FailedVerification)),
-            Algorithm::Ed25519Sha256 | Algorithm::MlDsa44 => {
-                Err(Error::Crypto(CryptoError::IncompatibleAlgorithms))
-            }
-        }
+        let input = HeaderInput {
+            headers,
+            canonicalization,
+        };
+        self.verify_input(input, signature, algorithm)
     }
 
     fn verify_bytes(&self, input: &[u8], signature: &[u8], algorithm: Algorithm) -> Result<()> {
-        match algorithm {
-            Algorithm::RsaSha256 => UnparsedPublicKey::new(
-                &RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY,
-                self.key.as_slice(),
-            )
-            .verify(input, signature)
-            .map_err(|_| Error::Crypto(CryptoError::FailedVerification)),
-            Algorithm::RsaSha1 => UnparsedPublicKey::new(
-                &RSA_PKCS1_1024_8192_SHA1_FOR_LEGACY_USE_ONLY,
-                self.key.as_slice(),
-            )
-            .verify(input, signature)
-            .map_err(|_| Error::Crypto(CryptoError::FailedVerification)),
-            Algorithm::Ed25519Sha256 | Algorithm::MlDsa44 => {
-                Err(Error::Crypto(CryptoError::IncompatibleAlgorithms))
-            }
-        }
+        self.verify_input(input, signature, algorithm)
     }
 
     fn public_key_bits(&self) -> usize {
-        rsa_modulus_bits(&self.key).unwrap_or_default()
+        rsa_modulus_bits(self.der()).unwrap_or_default()
     }
 
     fn heap_size(&self) -> usize {
-        self.key.capacity()
+        let parsed = match self {
+            Self::Parsed(_) => parsed_rsa_public_key_heap_size(self.public_key_bits() / 8),
+            Self::Malformed(_) => 0,
+        };
+        self.der().len() + parsed
     }
 }
 
@@ -415,10 +432,12 @@ impl VerifyingKey for Ed25519PublicKey {
             return Err(Error::Crypto(CryptoError::IncompatibleAlgorithms));
         }
 
-        let mut hasher = Sha256::hasher();
-        canonicalization.canonicalize_headers(headers, &mut hasher);
+        let hash = Sha256::digest(HeaderInput {
+            headers,
+            canonicalization,
+        });
         self.inner
-            .verify(hasher.complete().as_ref(), signature)
+            .verify(hash.as_ref(), signature)
             .map_err(|err| Error::Crypto(CryptoError::Library(err.to_string())))
     }
 
@@ -427,10 +446,8 @@ impl VerifyingKey for Ed25519PublicKey {
             return Err(Error::Crypto(CryptoError::IncompatibleAlgorithms));
         }
 
-        let mut hasher = Sha256::hasher();
-        hasher.write(input);
         self.inner
-            .verify(hasher.complete().as_ref(), signature)
+            .verify(Sha256::digest(input).as_ref(), signature)
             .map_err(|_| Error::Crypto(CryptoError::FailedVerification))
     }
 }
@@ -576,6 +593,10 @@ impl HashImpl for Sha1 {
     fn hasher() -> Self::Context {
         Context::new(&SHA1_FOR_LEGACY_USE_ONLY)
     }
+
+    fn digest(data: impl Writable) -> HashOutput {
+        buffered_digest(Self::hasher(), data)
+    }
 }
 
 impl HashImpl for Sha256 {
@@ -584,6 +605,10 @@ impl HashImpl for Sha256 {
     fn hasher() -> Self::Context {
         Context::new(&SHA256)
     }
+
+    fn digest(data: impl Writable) -> HashOutput {
+        buffered_digest(Self::hasher(), data)
+    }
 }
 
 impl HashImpl for Sha512 {
@@ -591,6 +616,10 @@ impl HashImpl for Sha512 {
 
     fn hasher() -> Self::Context {
         Context::new(&SHA512)
+    }
+
+    fn digest(data: impl Writable) -> HashOutput {
+        buffered_digest(Self::hasher(), data)
     }
 }
 
@@ -623,6 +652,112 @@ mod tests {
         assert!(matches!(key_der, PrivateKeyDer::Pkcs8(_)));
         RsaKey::<Sha256>::from_key_der(key_der).unwrap();
     }
+
+    fn unparsed(der: &[u8], signature: &[u8], algorithm: Algorithm) -> Result<()> {
+        let algorithm = match algorithm {
+            Algorithm::RsaSha1 => &RSA_PKCS1_1024_8192_SHA1_FOR_LEGACY_USE_ONLY,
+            _ => &RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY,
+        };
+        UnparsedPublicKey::new(algorithm, der)
+            .verify(MESSAGE, signature)
+            .map_err(|_| Error::Crypto(CryptoError::FailedVerification))
+    }
+
+    fn assert_same_as_unparsed(der: &[u8], signature: &[u8]) -> bool {
+        let key = RsaPublicKey::verifying_key_from_bytes(der).unwrap();
+        for algorithm in [Algorithm::RsaSha256, Algorithm::RsaSha1] {
+            assert_eq!(
+                key.verify_bytes(MESSAGE, signature, algorithm),
+                unparsed(der, signature, algorithm)
+            );
+        }
+        assert_eq!(
+            key.public_key_bits(),
+            rsa_modulus_bits(der).unwrap_or_default()
+        );
+        assert_eq!(
+            key.verify_bytes(MESSAGE, signature, Algorithm::Ed25519Sha256),
+            Err(Error::Crypto(CryptoError::IncompatibleAlgorithms))
+        );
+        unparsed(der, signature, Algorithm::RsaSha256).is_ok()
+    }
+
+    // A key parsed once accepts and rejects what a key parsed for each signature does.
+    #[test]
+    fn parsed_rsa_key_matches_unparsed() {
+        let private = RsaKey::<Sha256>::from_key_der(
+            PrivateKeyDer::from_pem_slice(PKCS1_PEM.as_bytes()).unwrap(),
+        )
+        .unwrap();
+        let der = private.public_key();
+        let signature = private.sign(MESSAGE).unwrap();
+
+        assert!(assert_same_as_unparsed(&der, &signature));
+        for pos in 0..signature.len() {
+            let mut changed = signature.clone();
+            changed[pos] ^= 1;
+            assert!(!assert_same_as_unparsed(&der, &changed));
+        }
+        for len in 0..der.len() {
+            assert!(!assert_same_as_unparsed(&der[..len], &signature));
+        }
+        for pos in 0..der.len() {
+            for mask in [0x01, 0x80, 0xff] {
+                let mut changed = der.clone();
+                changed[pos] ^= mask;
+                assert!(!assert_same_as_unparsed(&changed, &signature));
+            }
+        }
+        assert_same_as_unparsed(&[der.as_slice(), &[0]].concat(), &signature);
+    }
+
+    // A key under 1024 bits keeps its size but verifies nothing, not even its own signature.
+    #[test]
+    fn short_rsa_key_is_refused() {
+        let der = decode(SHORT_KEY);
+        assert!(!assert_same_as_unparsed(&der, &decode(SHORT_KEY_SHA256)));
+        assert!(!assert_same_as_unparsed(&der, &decode(SHORT_KEY_SHA1)));
+        let key = RsaPublicKey::verifying_key_from_bytes(&der).unwrap();
+        assert_eq!(key.public_key_bits(), 512);
+    }
+
+    // One key verifies good and bad signatures in any order, from several threads.
+    #[test]
+    fn parsed_rsa_key_is_reusable() {
+        let private = RsaKey::<Sha256>::from_key_der(
+            PrivateKeyDer::from_pem_slice(PKCS8_PEM.as_bytes()).unwrap(),
+        )
+        .unwrap();
+        let signature = private.sign(MESSAGE).unwrap();
+        let key = RsaPublicKey::verifying_key_from_bytes(&private.public_key()).unwrap();
+        let failed = Err(Error::Crypto(CryptoError::FailedVerification));
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..50 {
+                        let algorithm = Algorithm::RsaSha256;
+                        assert_eq!(key.verify_bytes(MESSAGE, &signature, algorithm), Ok(()));
+                        assert_eq!(key.verify_bytes(b"other", &signature, algorithm), failed);
+                        assert_eq!(key.verify_bytes(MESSAGE, &[], algorithm), failed);
+                    }
+                });
+            }
+        });
+        assert!(key.heap_size() > private.public_key().len() + 1024);
+    }
+
+    fn decode(hex: &str) -> Vec<u8> {
+        let (pairs, _) = hex.as_bytes().as_chunks::<2>();
+        pairs
+            .iter()
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    const MESSAGE: &[u8] = b"message";
+    const SHORT_KEY: &str = "3048024100cb2d2c8b6e54d74603b3344f51d85b9a21b9dfb24550706ccc8d5f7237d9b5f5c6fdc864dac2267a06f601ea8dc80216991b2cedda7e035240f85fafe45c503d0203010001";
+    const SHORT_KEY_SHA256: &str = "2976d1036cf66a73e392a789b8c88a5a74a3a88b92f82f069b33bb64e4b19d07c4675d8ad79847946f32066cfcdea4f410ac8059c4f97522458482c39b1e9c8d";
+    const SHORT_KEY_SHA1: &str = "475c6ac92f1d167d4614d542e554ddbe99a67c0b89e1ca242a88b3a7372176872337b38b4e09a65dd2f3af5b83a2ad4a1dfee3d6e5bb70b89735a48e42340465";
 
     const PKCS1_PEM: &str = r#"-----BEGIN RSA PRIVATE KEY-----
 MIIEoAIBAAKCAQEAplSshLNG7gYj7LckWBQ5Gg1mrFGj2soo3VuMKSbvfR6tMrnj

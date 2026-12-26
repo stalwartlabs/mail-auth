@@ -230,8 +230,12 @@ pub enum Dkim2Error {
     /// body hashes of the instances below it cannot be checked and the
     /// message is not a Fully Verified DKIM2 Message (§13, §14.2).
     NullBodyRecipe(u32),
-    /// The `Message-Instance` with this `m=` has a body recipe, and the
-    /// message was streamed, so the earlier body cannot be rebuilt.
+    /// The `Message-Instance` with this `m=` has a body recipe, but the
+    /// earlier body cannot be rebuilt: the message was streamed (reported as
+    /// [`Dkim2Result::TempError`](super::Dkim2Result::TempError)), or the
+    /// recreated bodies exceed the limit of
+    /// [`with_max_dkim2_recreated_body`](crate::MessageAuthenticator::with_max_dkim2_recreated_body)
+    /// (reported as [`Dkim2Result::PermError`](super::Dkim2Result::PermError)).
     BodyNotAvailable(u32),
     /// A `From` header field is not Authentic (§11): its domain and `d=` of
     /// the signature that covers it do not relaxed-match in either direction,
@@ -438,7 +442,7 @@ impl Display for Dkim2Error {
             Dkim2Error::BodyNotAvailable(m) => {
                 write!(
                     f,
-                    "Message-Instance m={m} needs the body of a streamed message"
+                    "Message-Instance m={m} needs an earlier body that is not available"
                 )
             }
             Dkim2Error::NullBodyRecipe(m) => {

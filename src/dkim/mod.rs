@@ -191,8 +191,9 @@ impl<T: SigningKey, State> DkimSigner<T, State> {
 
 /// The body hash (`bh=`) of a message, computed once with
 /// [`DkimSigner::compute_body_hash`] and reused by
-/// [`DkimSigner::sign_with_body_hash`] to sign the message with several
-/// signers.
+/// [`DkimSigner::sign_with_body_hash`] and
+/// [`DkimSigner::sign_chained_with_body_hash`] to sign the message with
+/// several signers.
 ///
 /// Records the body canonicalization and hash algorithm it was computed with,
 /// so a signer configured differently never uses it.

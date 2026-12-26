@@ -38,13 +38,12 @@
 use crate::{
     AuthenticatedMessage, Error,
     crypto::{HashAlgorithm, HashContext, HashImpl, HashOutput, Sha1, Sha256, Sha512},
+    digests::BodyHashKey,
     dkim::{Canonicalization, canonicalize::BodyHasher, streaming::find_header_boundary},
     dkim2::{Dkim2Hash, recipe::BodyRecipe, streaming::BodyDigests},
     headers::Writer,
     message::StreamedBody,
 };
-
-type BodyHash = (Canonicalization, HashAlgorithm, u64, Vec<u8>);
 
 /// Parses a message fed in chunks, yielding a [`StreamedMessage`].
 pub struct MessageStream {
@@ -59,7 +58,7 @@ pub struct MessageStream {
 }
 
 struct BodyState {
-    hashers: Vec<(Canonicalization, HashAlgorithm, u64, BodyHasher<AnyHash>)>,
+    hashers: Vec<(BodyHashKey, BodyHasher<AnyHash>)>,
     dkim2: Option<BodyHasher<BodyDigests>>,
     len: u64,
 }
@@ -170,14 +169,22 @@ impl MessageStream {
             .flat_map(|message| &message.dkim2_instances)
             .map(|header| &header.header);
 
-        let mut wanted: Vec<(Canonicalization, HashAlgorithm, u64)> = parsed
+        let extra = self
+            .extra
             .iter()
-            .flat_map(|message| &message.body_hashes)
-            .map(|(cb, ha, l, _)| (*cb, *ha, *l))
-            .collect();
-        for (cb, ha) in &self.extra {
-            if !wanted.contains(&(*cb, *ha, 0)) {
-                wanted.push((*cb, *ha, 0));
+            .map(|&(canonicalization, algorithm)| BodyHashKey {
+                canonicalization,
+                algorithm,
+                limit: 0,
+            });
+        let mut wanted: Vec<BodyHashKey> = Vec::new();
+        for key in parsed
+            .iter()
+            .flat_map(AuthenticatedMessage::body_hash_keys)
+            .chain(extra)
+        {
+            if !wanted.contains(&key) {
+                wanted.push(key);
             }
         }
         let dkim2: Vec<Dkim2Hash> = instances
@@ -199,7 +206,13 @@ impl MessageStream {
         let mut body = BodyState {
             hashers: wanted
                 .into_iter()
-                .map(|(cb, ha, l)| (cb, ha, l, BodyHasher::new(AnyHash::new(ha), cb, l)))
+                .map(|key| {
+                    let hasher = AnyHash::new(key.algorithm);
+                    (
+                        key,
+                        BodyHasher::new(hasher, key.canonicalization, key.limit),
+                    )
+                })
                 .collect(),
             dkim2: (!dkim2.is_empty()).then(|| BodyDigests::hasher_for(dkim2)),
             len: 0,
@@ -228,15 +241,13 @@ impl MessageStream {
             headers: self.buffer,
             strict: self.strict,
             needs_body: self.needs_body,
-            hashes: body
-                .hashers
-                .into_iter()
-                .map(|(cb, ha, l, hasher)| {
-                    (cb, ha, l, hasher.finish().0.complete().as_ref().to_vec())
-                })
-                .collect(),
             body: StreamedBody {
                 len: body.len,
+                hashes: body
+                    .hashers
+                    .into_iter()
+                    .map(|(key, hasher)| (key, hasher.finish().0.complete()))
+                    .collect(),
                 dkim2: body
                     .dkim2
                     .map(|hasher| hasher.finish().0.complete())
@@ -249,7 +260,7 @@ impl MessageStream {
 impl BodyState {
     fn write(&mut self, chunk: &[u8]) {
         self.len += chunk.len() as u64;
-        for (_, _, _, hasher) in &mut self.hashers {
+        for (_, hasher) in &mut self.hashers {
             hasher.write(chunk);
         }
         if let Some(hasher) = &mut self.dkim2 {
@@ -264,7 +275,6 @@ pub struct StreamedMessage {
     headers: Vec<u8>,
     strict: bool,
     needs_body: bool,
-    hashes: Vec<BodyHash>,
     pub(crate) body: StreamedBody,
 }
 
@@ -272,14 +282,8 @@ impl StreamedMessage {
     /// The message, for the `verify_*` methods, ARC sealing and DKIM2
     /// signing. Its [`raw_body`](AuthenticatedMessage::raw_body) is empty.
     pub fn message(&self) -> AuthenticatedMessage<'_> {
-        AuthenticatedMessage::parse_streamed(
-            &self.headers,
-            None,
-            self.strict,
-            &self.hashes,
-            self.body.clone(),
-        )
-        .unwrap_or_default()
+        AuthenticatedMessage::parse_streamed(&self.headers, None, self.strict, self.body.clone())
+            .unwrap_or_default()
     }
 
     /// The message with the header fields in `prepend` added in front of
@@ -298,7 +302,6 @@ impl StreamedMessage {
             &self.headers,
             Some(prepend),
             self.strict,
-            &self.hashes,
             self.body.clone(),
         )
     }
@@ -389,8 +392,8 @@ mod test {
                     let message = streamed.message();
                     assert!(message.raw_body().is_empty(), "{what}");
                     assert_eq!(message.headers(), buffered.headers(), "{what}");
-                    for expected in &buffered.body_hashes {
-                        assert!(message.body_hashes.contains(expected), "{what}");
+                    for key in buffered.body_hash_keys() {
+                        assert_eq!(message.body_hash(key), buffered.body_hash(key), "{what}");
                     }
 
                     let s_dkim = resolver
@@ -469,6 +472,34 @@ mod test {
         );
     }
 
+    // A seal with a body length uses the declared hash of the whole body and its real length.
+    #[tokio::test]
+    async fn seal_with_body_length_matches_buffered() {
+        let raw =
+            b"From: a@manchego.org\r\nTo: b@example.org\r\nSubject: x\r\n\r\nbody  \r\n\r\n\r\n";
+        let resolver = MessageAuthenticator::new_system_conf().unwrap();
+        let caches = new_cache("");
+        let results = AuthenticationResults::new("manchego.org");
+        let buffered = AuthenticatedMessage::parse(raw).unwrap();
+        let arc = resolver.verify_arc(caches.parameters(&buffered)).await;
+        let sealer = sealer().body_length(true);
+        let expected = sealer.seal(&buffered, &results, &arc).unwrap().signature;
+        assert_eq!(expected.l, buffered.raw_body().len() as u64);
+
+        let declared = stream(raw, 5, true);
+        let message = declared.message();
+        let sealed = sealer.seal(&message, &results, &arc).unwrap().signature;
+        assert_eq!((sealed.l, sealed.bh), (expected.l, expected.bh));
+
+        let undeclared = stream(raw, 5, false);
+        assert_eq!(
+            sealer
+                .seal(&undeclared.message(), &results, &arc)
+                .unwrap_err(),
+            Error::BodyNotAvailable
+        );
+    }
+
     // Body length tags hash the first l= bytes; undeclared prepended hashes are refused.
     #[test]
     fn body_length_and_undeclared_signature() {
@@ -496,8 +527,9 @@ mod test {
         signed.extend_from_slice(b"appended\r\n");
 
         let buffered = AuthenticatedMessage::parse_with_opts(&signed, None, false).unwrap();
-        assert_eq!(buffered.body_hashes.len(), 1);
-        assert_ne!(buffered.body_hashes[0].2, 0);
+        let keys: Vec<_> = buffered.body_hash_keys().collect();
+        assert_eq!(keys.len(), 1);
+        assert_ne!(keys[0].limit, 0);
         for &chunk in CHUNKS {
             let mut stream = MessageStream::new().strict(false);
             for chunk in signed.chunks(chunk.min(signed.len())) {
@@ -506,8 +538,8 @@ mod test {
             let streamed = stream.finish().unwrap();
             assert_eq!(streamed.body.len, (raw.len() - 55 + 10) as u64);
             assert_eq!(
-                streamed.message().body_hashes,
-                buffered.body_hashes,
+                streamed.message().body_hash(keys[0]),
+                buffered.body_hash(keys[0]),
                 "chunk {chunk}"
             );
 

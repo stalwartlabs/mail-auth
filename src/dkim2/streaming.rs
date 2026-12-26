@@ -7,15 +7,14 @@
 //! Streaming DKIM2 signing: the message is fed in chunks and only the header
 //! section is buffered, which keeps memory usage low for large messages.
 
-use super::{
-    Dkim2Hash, Dkim2Output, Dkim2Signed, Dkim2Signer, MessageInstance, canonicalize::Digests,
-    sign::Hop,
-};
+use super::{Dkim2Hash, Dkim2Output, Dkim2Signed, Dkim2Signer, canonicalize::Digests, sign::Hop};
 use crate::{
     AuthenticatedMessage, Error,
     crypto::{HashContext, HashImpl, Sha256, Sha512},
+    digests::UnsharedDigests,
     dkim::{Canonicalization, canonicalize::BodyHasher, streaming::find_header_boundary},
     headers::Writer,
+    message::StreamedBody,
     signer::Ready,
 };
 
@@ -154,34 +153,25 @@ impl Dkim2SigningStream<'_> {
         R: IntoIterator<Item: AsRef<str>>,
         I: Into<String>,
     {
-        let message = AuthenticatedMessage::parse(&self.buffer).ok_or(Error::Parse)?;
+        let mut message = AuthenticatedMessage::parse(&self.buffer).ok_or(Error::Parse)?;
         let body = self.body.unwrap_or_else(|| {
             let mut body = BodyDigests::hasher(self.signer, &message);
             body.write(message.raw_body());
             body
         });
-        let body = body.finish().0.complete();
+        message.streamed_body = Some(Box::new(StreamedBody {
+            dkim2: body.finish().0.complete(),
+            ..Default::default()
+        }));
 
-        let (new_instance, body) = if message.dkim2_instances.is_empty() {
-            (
-                MessageInstance::from_recipe_with_body(
-                    &message,
-                    None,
-                    &self.signer.hashes,
-                    Some(body),
-                ),
-                None,
-            )
-        } else {
-            (None, Some(body))
-        };
-        self.signer
-            .sign_internal(&message, hop, new_instance.as_ref(), verified, now, body)
-            .map(|(signature, policy_domain)| Dkim2Signed {
-                message_instance: new_instance,
-                signature,
-                policy_domain,
-            })
+        self.signer.sign_message_at(
+            &message,
+            None,
+            hop,
+            verified,
+            now,
+            Some(&mut UnsharedDigests::default()),
+        )
     }
 }
 
@@ -205,13 +195,7 @@ impl BodyDigests {
     }
 
     pub(crate) fn hasher_for(hashes: impl IntoIterator<Item = Dkim2Hash>) -> BodyHasher<Self> {
-        let mut wanted = [false; Dkim2Hash::COUNT];
-        for hash in hashes {
-            if let Some(slot) = wanted.get_mut(hash.index()) {
-                *slot = true;
-            }
-        }
-        let [sha256, sha512] = wanted;
+        let [sha256, sha512] = Dkim2Hash::wanted(hashes);
         BodyHasher::new(
             BodyDigests {
                 sha256: sha256.then(Sha256::hasher),

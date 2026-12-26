@@ -10,20 +10,25 @@
 //! parses the authentication headers it contains (`DKIM-Signature` from
 //! RFC 6376, `ARC-Seal`, `ARC-Message-Signature` and
 //! `ARC-Authentication-Results` from RFC 8617, `DKIM2-Signature` and
-//! `Message-Instance` from draft-ietf-dkim-dkim2-spec) and precomputes the
-//! body hashes the DKIM and ARC verifiers need. The verifiers on
+//! `Message-Instance` from draft-ietf-dkim-dkim2-spec). The verifiers on
 //! [`MessageAuthenticator`](crate::MessageAuthenticator) take it as input.
+//! They compute the body hashes they need once and keep them in it.
 
 #[cfg(feature = "arc")]
 use crate::arc;
 use crate::{
     Error,
-    crypto::HashAlgorithm,
-    dkim::{self, Canonicalization},
-    dkim2::{self, Dkim2Hash, canonicalize::Digests},
+    crypto::HashOutput,
+    digests::{BodyHashKey, DigestCache, DigestKey, UnsharedDigests},
+    dkim,
+    dkim2::{
+        self, Dkim2Hash,
+        canonicalize::{DigestRefs, Digests, SignedHeaders, body_digests, header_digests},
+    },
     headers::{AuthenticatedHeader, Header, HeaderParser},
 };
 use mail_parser::{AddressList, HeaderForm, HeaderName, Message};
+use std::ptr;
 
 const EXPECTED_HEADER_COUNT: usize = 32;
 const MAX_DKIM_SIGNATURES: usize = 16;
@@ -55,7 +60,7 @@ pub struct AuthenticatedMessage<'x> {
     pub(crate) has_invalid_from: bool,
     pub(crate) raw_message: &'x [u8],
     pub(crate) body_offset: u32,
-    pub(crate) body_hashes: Vec<(Canonicalization, HashAlgorithm, u64, Vec<u8>)>,
+    pub(crate) digests: DigestCache,
     pub(crate) streamed_body: Option<Box<StreamedBody>>,
     pub(crate) dkim_headers: Vec<Header<'x, dkim::Signature>>,
     pub(crate) dkim2_signatures: Vec<Header<'x, dkim2::Signature>>,
@@ -79,6 +84,7 @@ pub struct AuthenticatedMessage<'x> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct StreamedBody {
     pub(crate) len: u64,
+    pub(crate) hashes: Vec<(BodyHashKey, HashOutput)>,
     pub(crate) dkim2: Digests,
 }
 
@@ -247,7 +253,6 @@ impl<'x> AuthenticatedMessage<'x> {
         header_section: &'x [u8],
         prepend_headers: Option<&'x [u8]>,
         strict: bool,
-        body_hashes: &[(Canonicalization, HashAlgorithm, u64, Vec<u8>)],
         body: StreamedBody,
     ) -> crate::Result<Self> {
         let mut message = AuthenticatedMessage {
@@ -265,21 +270,11 @@ impl<'x> AuthenticatedMessage<'x> {
         }
         message.body_offset = header_section.len() as u32;
         let mut message = message.finalize();
-        for (cb, ha, l, bh) in &mut message.body_hashes {
-            *bh = body_hashes
-                .iter()
-                .find(|(c, h, len, _)| c == cb && h == ha && len == l)
-                .map(|(_, _, _, bh)| bh.clone())
-                .ok_or(Error::BodyNotAvailable)?;
-        }
-        for hash in body_hashes {
-            if !message
-                .body_hashes
-                .iter()
-                .any(|(c, h, l, _)| (c, h, l) == (&hash.0, &hash.1, &hash.2))
-            {
-                message.body_hashes.push(hash.clone());
-            }
+        if !message
+            .body_hash_keys()
+            .all(|key| body.hashes.iter().any(|(k, _)| *k == key))
+        {
+            return Err(Error::BodyNotAvailable);
         }
         let named = message
             .dkim2_instances
@@ -301,14 +296,85 @@ impl<'x> AuthenticatedMessage<'x> {
         self.streamed_body.is_some()
     }
 
-    pub(crate) fn streamed_dkim2_digests(
-        &self,
-        wanted: impl IntoIterator<Item = Dkim2Hash>,
-    ) -> crate::Result<Option<Digests>> {
-        match self.streamed_body.as_deref() {
-            Some(body) if body.has_dkim2_digests(wanted) => Ok(Some(body.dkim2.clone())),
-            Some(_) => Err(Error::BodyNotAvailable),
-            None => Ok(None),
+    pub(crate) fn body_hash_keys(&self) -> impl Iterator<Item = BodyHashKey> {
+        let keys = self
+            .dkim_headers
+            .iter()
+            .map(|header| BodyHashKey::from(&header.header));
+        #[cfg(feature = "arc")]
+        let keys = {
+            let within_limit = self.ams_headers.len() <= arc::MAX_ARC_SETS;
+            keys.chain(
+                self.ams_headers
+                    .iter()
+                    .map(|header| BodyHashKey::from(&header.header))
+                    .filter(move |key| key.limit == 0 || within_limit),
+            )
+        };
+        keys
+    }
+
+    pub(crate) fn body_hash(&self, mut key: BodyHashKey) -> crate::Result<&HashOutput> {
+        if let Some(body) = self.streamed_body.as_deref() {
+            return body
+                .hashes
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, digest)| digest)
+                .ok_or(Error::BodyNotAvailable);
+        }
+
+        let body = self.raw_body();
+        if key.limit >= body.len() as u64 {
+            key.limit = 0;
+        }
+        Ok(self.digests.get_or_compute(key, || {
+            key.algorithm
+                .hash(key.canonicalization.canonical_body(body, key.limit))
+        }))
+    }
+
+    pub(crate) fn dkim2_digests<'y>(
+        &'y self,
+        wanted: [bool; Dkim2Hash::COUNT],
+        unshared: Option<&'y mut UnsharedDigests>,
+    ) -> crate::Result<(DigestRefs<'y>, DigestRefs<'y>)> {
+        let (headers, body) = unshared
+            .map(|unshared| (&mut unshared.headers, &mut unshared.body))
+            .unzip();
+        let body = self.dkim2_body_digests(wanted, body)?;
+        let headers = self
+            .digests
+            .dkim2(wanted, headers, DigestKey::Dkim2Headers, |missing| {
+                header_digests(&SignedHeaders::new(&self.headers), missing)
+            });
+        Ok((headers, body))
+    }
+
+    pub(crate) fn dkim2_body_digests<'y>(
+        &'y self,
+        wanted: [bool; Dkim2Hash::COUNT],
+        unshared: Option<&'y mut Digests>,
+    ) -> crate::Result<DigestRefs<'y>> {
+        let Some(body) = self.streamed_body.as_deref() else {
+            return Ok(self
+                .digests
+                .dkim2(wanted, unshared, DigestKey::dkim2_body, |missing| {
+                    body_digests(self.raw_body(), missing)
+                }));
+        };
+        let mut digests = [None; Dkim2Hash::COUNT];
+        for ((digest, streamed), wanted) in digests.iter_mut().zip(&body.dkim2).zip(wanted) {
+            if wanted {
+                *digest = Some(streamed.as_ref().ok_or(Error::BodyNotAvailable)?.as_ref());
+            }
+        }
+        Ok(digests)
+    }
+
+    pub(crate) fn reuse_dkim2_body_digests(&self, other: &AuthenticatedMessage<'_>) {
+        if ptr::eq(self.raw_body(), other.raw_body()) {
+            self.digests.copy_dkim2_bodies(&other.digests);
         }
     }
 
@@ -367,15 +433,6 @@ impl<'x> AuthenticatedMessage<'x> {
         }
         match dkim::Signature::parse(value) {
             Ok(signature) if signature.l == 0 || !strict => {
-                let ha = HashAlgorithm::from(signature.a);
-                if !self
-                    .body_hashes
-                    .iter()
-                    .any(|(c, h, l, _)| c == &signature.cb && h == &ha && l == &signature.l)
-                {
-                    self.body_hashes
-                        .push((signature.cb, ha, signature.l, Vec::new()));
-                }
                 self.dkim_headers.push(Header::new(name, value, signature));
             }
             Ok(_) => {
@@ -415,15 +472,6 @@ impl<'x> AuthenticatedMessage<'x> {
     fn parse_ams(&mut self, name: &'x [u8], value: &'x [u8], strict: bool) {
         match arc::Signature::parse(value) {
             Ok(signature) if signature.l == 0 || !strict => {
-                let ha = HashAlgorithm::from(signature.a);
-                if !self
-                    .body_hashes
-                    .iter()
-                    .any(|(c, h, l, _)| c == &signature.cb && h == &ha && l == &signature.l)
-                {
-                    self.body_hashes
-                        .push((signature.cb, ha, signature.l, Vec::new()));
-                }
                 self.ams_headers.push(Header::new(name, value, signature));
             }
             Ok(_) => {
@@ -470,15 +518,6 @@ impl<'x> AuthenticatedMessage<'x> {
     }
 
     fn finalize(mut self) -> Self {
-        let body = self
-            .raw_message
-            .get(self.body_offset as usize..)
-            .unwrap_or_default();
-
-        for (cb, ha, l, bh) in &mut self.body_hashes {
-            *bh = ha.hash(cb.canonical_body(body, *l)).as_ref().to_vec();
-        }
-
         #[cfg(feature = "arc")]
         if !self.as_headers.is_empty() && !self.has_arc_errors {
             self.as_headers.sort_unstable_by_key(|h| h.header.i);
@@ -656,6 +695,29 @@ impl<'x> AuthenticatedMessage<'x> {
 #[cfg(test)]
 mod test {
     use super::{AuthenticatedMessage, MAX_DKIM_SIGNATURES};
+    #[cfg(feature = "arc")]
+    use crate::{
+        DkimResult, MessageAuthenticator,
+        arc::{ArcError, MAX_ARC_SETS},
+        dns::cache::test::DummyCaches,
+    };
+    use crate::{
+        Error,
+        crypto::HashAlgorithm,
+        digests::{BodyHashKey, DigestCache, UnsharedDigests},
+        dkim::Canonicalization,
+        dkim2::{
+            Dkim2Hash,
+            canonicalize::{Digests, SignedHeaders, body_digests, header_digests},
+        },
+        stream::MessageStream,
+    };
+    #[cfg(feature = "arc")]
+    use mail_parser::MessageParser;
+    use std::{
+        panic::{RefUnwindSafe, UnwindSafe},
+        thread,
+    };
 
     // Only the first MAX_DKIM_SIGNATURES DKIM-Signature headers are parsed and verified.
     #[test]
@@ -676,5 +738,328 @@ mod test {
             format!("example{}.org", MAX_DKIM_SIGNATURES - 1)
         );
         assert!(!message.has_dkim_errors());
+    }
+
+    #[cfg(feature = "arc")]
+    fn arc_chain(sets: usize) -> String {
+        let mut raw = String::new();
+        for i in 1..=sets {
+            let instance = i.min(MAX_ARC_SETS);
+            let cv = if i == 1 { "none" } else { "pass" };
+            raw.push_str(&format!(
+                "ARC-Seal: i={instance}; a=rsa-sha256; d=example.org; s=sel; cv={cv}; b=dzdV\r\n\
+                 ARC-Message-Signature: i={instance}; a=rsa-sha256; c=simple/simple; d=example.org; s=sel; h=from; l={i}; bh=MTIz; b=dzdV\r\n\
+                 ARC-Authentication-Results: i={instance}; mx.example.org; spf=pass\r\n"
+            ));
+        }
+        raw.push_str("From: jdoe@example.org\r\n\r\n");
+        raw.push_str(&"Hello\r\n".repeat(200));
+        raw
+    }
+
+    // Only the newest set is hashed, or up to MAX_ARC_SETS when streaming; a longer chain is not hashed.
+    #[cfg(feature = "arc")]
+    #[tokio::test]
+    async fn arc_body_hash_count_limit() {
+        let resolver = MessageAuthenticator::new_system_conf().unwrap();
+        for (sets, hashes, streamed_hashes, expected) in [
+            (
+                MAX_ARC_SETS,
+                1,
+                MAX_ARC_SETS,
+                DkimResult::Neutral(Error::Arc(ArcError::BodyHashMismatch)),
+            ),
+            (
+                MAX_ARC_SETS + 1,
+                0,
+                0,
+                DkimResult::Fail(Error::Arc(ArcError::ChainTooLong)),
+            ),
+            (
+                MAX_ARC_SETS * 10,
+                0,
+                0,
+                DkimResult::Fail(Error::Arc(ArcError::ChainTooLong)),
+            ),
+        ] {
+            let raw = arc_chain(sets);
+            let parsed = MessageParser::new().parse(&raw).unwrap();
+            let mut stream = MessageStream::new().strict(false);
+            stream.write(raw.as_bytes());
+            let streamed = stream.finish().unwrap();
+            for message in [
+                AuthenticatedMessage::parse_with_opts(raw.as_bytes(), None, false).unwrap(),
+                AuthenticatedMessage::from_parsed(&parsed, raw.as_bytes(), false),
+                streamed.message(),
+            ] {
+                assert!(!message.has_arc_errors());
+                assert_eq!(message.arc_message_signatures().len(), sets);
+                assert_eq!(message.digests.len(), 0);
+                let caches = DummyCaches::new();
+                let output = resolver.verify_arc(caches.parameters(&message)).await;
+                assert_eq!(output.result(), &expected);
+                match message.streamed_body.as_deref() {
+                    Some(body) => assert_eq!(body.hashes.len(), streamed_hashes),
+                    None => assert_eq!(message.digests.len(), hashes),
+                }
+            }
+        }
+    }
+
+    // An unparsable ARC header behind too many sets is still the reported error.
+    #[cfg(feature = "arc")]
+    #[tokio::test]
+    async fn arc_error_after_too_many_sets() {
+        let resolver = MessageAuthenticator::new_system_conf().unwrap();
+        let raw = format!(
+            "{}{}",
+            arc_chain(MAX_ARC_SETS + 1).split_once("From:").unwrap().0,
+            "ARC-Message-Signature: i=51; a=rsa-sha256; d=example.org; s=sel; h=from; bh=MTIz; b=dzdV\r\n\
+             From: jdoe@example.org\r\n\r\nHello\r\n"
+        );
+        let message = AuthenticatedMessage::parse_with_opts(raw.as_bytes(), None, false).unwrap();
+        let caches = DummyCaches::new();
+        let output = resolver.verify_arc(caches.parameters(&message)).await;
+        assert_eq!(
+            output.result(),
+            &DkimResult::Neutral(Error::Arc(ArcError::InvalidInstance(51)))
+        );
+    }
+
+    // DKIM signatures and full-body ARC hashes are wanted whatever the number of ARC sets.
+    #[cfg(feature = "arc")]
+    #[test]
+    fn arc_limit_keeps_other_body_hashes() {
+        let raw = format!(
+            "{}{}",
+            arc_chain(MAX_ARC_SETS + 1).split_once("From:").unwrap().0,
+            "ARC-Message-Signature: i=50; a=rsa-sha256; c=relaxed/relaxed; d=example.org; s=sel; h=from; bh=MTIz; b=dzdV\r\n\
+             DKIM-Signature: v=1; a=ed25519-sha256; c=simple/simple; d=example.org; s=sel; h=from; l=3; bh=MTIz; b=dzdV\r\n\
+             DKIM-Signature: v=1; a=ed25519-sha256; c=relaxed/relaxed; d=example.org; s=sel; h=from; l=3; bh=MTIz; b=dzdV\r\n\
+             From: jdoe@example.org\r\n\r\nHello\r\n"
+        );
+        let message = AuthenticatedMessage::parse_with_opts(raw.as_bytes(), None, false).unwrap();
+        assert_eq!(message.dkim_signatures().len(), 2);
+        let lengths: Vec<_> = message
+            .body_hash_keys()
+            .map(|key| (key.canonicalization, key.limit))
+            .collect();
+        assert_eq!(
+            lengths,
+            [
+                (Canonicalization::Simple, 3),
+                (Canonicalization::Relaxed, 3),
+                (Canonicalization::Relaxed, 0),
+            ]
+        );
+    }
+
+    // Cached digests equal direct ones, in any order and for limits around the body length.
+    #[test]
+    fn body_hash_matches_direct_hash() {
+        let raw = b"From: jdoe@example.org\r\n\r\nHello  world \r\n\r\nbye\r\n\r\n\r\n";
+        let message = AuthenticatedMessage::parse(raw).unwrap();
+        let body = message.raw_body();
+        for _ in 0..2 {
+            for limit in 0..body.len() as u64 + 3 {
+                for canonicalization in [Canonicalization::Relaxed, Canonicalization::Simple] {
+                    for algorithm in [
+                        HashAlgorithm::Sha1,
+                        HashAlgorithm::Sha256,
+                        HashAlgorithm::Sha512,
+                    ] {
+                        let key = BodyHashKey {
+                            canonicalization,
+                            algorithm,
+                            limit,
+                        };
+                        assert_eq!(
+                            message.body_hash(key),
+                            Ok(&algorithm.hash(canonicalization.canonical_body(body, limit))),
+                            "{key:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(message.digests.len(), body.len() * 6);
+        let copy = message.clone();
+        assert_eq!(copy.digests.len(), body.len() * 6);
+        assert_eq!(copy, AuthenticatedMessage::parse(raw).unwrap());
+    }
+
+    // A streamed message has no body to hash: an undeclared key is an error, not the hash of nothing.
+    #[test]
+    fn undeclared_streamed_body_hash_is_an_error() {
+        let raw = b"From: jdoe@example.org\r\n\r\nHello\r\n";
+        let mut stream =
+            MessageStream::new().also_hash(Canonicalization::Relaxed, HashAlgorithm::Sha256);
+        stream.write(raw);
+        let streamed = stream.finish().unwrap();
+        let message = streamed.message();
+        for canonicalization in [Canonicalization::Relaxed, Canonicalization::Simple] {
+            for algorithm in [HashAlgorithm::Sha1, HashAlgorithm::Sha256] {
+                for limit in [0, 3, 100] {
+                    let key = BodyHashKey {
+                        canonicalization,
+                        algorithm,
+                        limit,
+                    };
+                    let declared = (canonicalization, algorithm, limit)
+                        == (Canonicalization::Relaxed, HashAlgorithm::Sha256, 0);
+                    let expected = algorithm.hash(canonicalization.canonical_body(b"Hello\r\n", 0));
+                    assert_eq!(
+                        message.body_hash(key),
+                        if declared {
+                            Ok(&expected)
+                        } else {
+                            Err(Error::BodyNotAvailable)
+                        },
+                        "{key:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(message.digests.len(), 0);
+    }
+
+    // Concurrent readers get the right digests and leave one entry per key.
+    #[test]
+    fn digest_cache_is_consistent_across_threads() {
+        for _ in 0..50 {
+            let cache = DigestCache::default();
+            thread::scope(|scope| {
+                for offset in 0..4 {
+                    let cache = &cache;
+                    scope.spawn(move || {
+                        for step in 0..8 {
+                            let limit = (offset * 3 + step) % 8;
+                            let key = BodyHashKey {
+                                canonicalization: Canonicalization::Relaxed,
+                                algorithm: HashAlgorithm::Sha256,
+                                limit,
+                            };
+                            let digest = || HashAlgorithm::Sha256.hash(&limit.to_be_bytes()[..]);
+                            assert_eq!(cache.get_or_compute(key, digest), &digest());
+                        }
+                    });
+                }
+            });
+            assert_eq!(cache.len(), 8);
+        }
+    }
+
+    // The digest store keeps the message usable across threads and tasks.
+    #[test]
+    fn message_is_send_and_sync() {
+        fn check<T: Send + Sync + Unpin + UnwindSafe + RefUnwindSafe>() {}
+        check::<AuthenticatedMessage<'static>>();
+    }
+
+    // DKIM2 digests equal direct ones for every request order, only shared ones are stored, and a
+    // DKIM body hash is shared.
+    #[test]
+    fn dkim2_digests_match_direct_digests() {
+        let raw = b"Subject: b\r\nFrom: jdoe@example.org\r\nsubject: a\r\n\r\nHello \r\n\r\n";
+        let reference = AuthenticatedMessage::parse(raw).unwrap();
+        let all = [true; Dkim2Hash::COUNT];
+        let headers = header_digests(&SignedHeaders::new(&reference.headers), all);
+        let body = body_digests(reference.raw_body(), all);
+        let expected = |digests: &Digests, wanted: [bool; Dkim2Hash::COUNT]| {
+            let mut expected = [None, None];
+            for ((expected, digest), wanted) in expected.iter_mut().zip(digests).zip(wanted) {
+                *expected = digest
+                    .as_ref()
+                    .filter(|_| wanted)
+                    .map(|d| d.as_ref().to_vec());
+            }
+            expected
+        };
+        let requests = [[false, false], [true, false], [false, true], [true, true]];
+        for first in requests {
+            for second in requests {
+                let message = AuthenticatedMessage::parse(raw).unwrap();
+                let mut seen = [false; Dkim2Hash::COUNT];
+                for wanted in [first, second] {
+                    let stored = message.digests.len();
+                    let mut unshared = UnsharedDigests::default();
+                    for unshared in [Some(&mut unshared), None] {
+                        assert_eq!(message.digests.len(), stored);
+                        let digests = message.dkim2_digests(wanted, unshared).unwrap();
+                        assert_eq!(
+                            [digests.0, digests.1].map(|d| d.map(|d| d.map(<[u8]>::to_vec))),
+                            [expected(&headers, wanted), expected(&body, wanted)]
+                        );
+                    }
+                    for (seen, wanted) in seen.iter_mut().zip(wanted) {
+                        *seen |= wanted;
+                    }
+                }
+                let entries = 2 * seen.iter().filter(|seen| **seen).count();
+                assert_eq!(message.digests.len(), entries);
+                let key = BodyHashKey {
+                    canonicalization: Canonicalization::Simple,
+                    algorithm: HashAlgorithm::Sha256,
+                    limit: 0,
+                };
+                assert_eq!(message.body_hash(key).unwrap(), body[0].as_ref().unwrap());
+                let entries = entries + usize::from(!seen[0]);
+                assert_eq!(message.digests.len(), entries);
+            }
+        }
+    }
+
+    // Body digests are taken from another message only if both hold the same bytes in memory.
+    #[test]
+    fn dkim2_body_digests_are_reused() {
+        let raw = b"From: jdoe@example.org\r\n\r\nHello\r\n".to_vec();
+        let copy = raw.clone();
+        let edited = b"From: jdoe@example.org\r\n\r\nHullo\r\n";
+        let verified = AuthenticatedMessage::parse(&raw).unwrap();
+        verified
+            .dkim2_digests([true; Dkim2Hash::COUNT], None)
+            .unwrap();
+        for (raw, reused) in [
+            (raw.as_slice(), 2),
+            (copy.as_slice(), 0),
+            (edited.as_slice(), 0),
+        ] {
+            let message =
+                AuthenticatedMessage::parse_with_opts(raw, Some(b"Subject: added\r\n"), true)
+                    .unwrap();
+            message.reuse_dkim2_body_digests(&verified);
+            assert_eq!(message.digests.len(), reused);
+            let expected = body_digests(message.raw_body(), [true; Dkim2Hash::COUNT]);
+            let digests = message.dkim2_body_digests([true; Dkim2Hash::COUNT], None);
+            assert_eq!(
+                digests,
+                Ok(expected.each_ref().map(|d| d.as_ref().map(AsRef::as_ref)))
+            );
+        }
+    }
+
+    // A streamed message returns the body digests it has and an error for the others.
+    #[test]
+    fn dkim2_digests_of_streamed_message() {
+        let raw = b"From: jdoe@example.org\r\n\r\nHello\r\n";
+        let mut stream = MessageStream::new().also_hash_dkim2(Dkim2Hash::Sha512);
+        stream.write(raw);
+        let streamed = stream.finish().unwrap();
+        let message = streamed.message();
+        let expected = body_digests(b"Hello\r\n", [false, true]);
+        assert_eq!(
+            message.dkim2_body_digests([false, true], None),
+            Ok([None, expected[1].as_ref().map(AsRef::as_ref)])
+        );
+        assert_eq!(
+            message.dkim2_body_digests([false, false], None),
+            Ok([None, None])
+        );
+        for wanted in [[true, false], [true, true]] {
+            assert_eq!(
+                message.dkim2_body_digests(wanted, None),
+                Err(Error::BodyNotAvailable)
+            );
+        }
     }
 }

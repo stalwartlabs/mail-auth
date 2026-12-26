@@ -180,3 +180,99 @@ tests:
     ip: 192.168.1.2
     expect: permerror
 
+---
+# A pass is final for the including record only: each parent applies the
+# qualifier of its own include, and resumes unless the result is a pass.
+
+name: Include nested qualifiers
+records:
+  spf: leaf.nested.org v=spf1 ip4:192.0.2.0/24 -all
+  spf: pass.nested.org v=spf1 include:leaf.nested.org -all
+  spf: negated.nested.org v=spf1 -include:leaf.nested.org ~all
+  spf: a1.nested.org v=spf1 -include:pass.nested.org +all
+  spf: a2.nested.org v=spf1 include:negated.nested.org ip4:192.0.2.1 -all
+  spf: a3.nested.org v=spf1 ~include:leaf.nested.org +all
+  spf: resumed.nested.org v=spf1 -include:leaf.nested.org ?all
+  spf: a4.nested.org v=spf1 include:resumed.nested.org include:missing.nested.org +all
+tests:
+  - domain: a1.nested.org
+    sender: sender@a1.nested.org
+    ip: 192.0.2.1
+    expect: fail
+  - domain: a1.nested.org
+    sender: sender@a1.nested.org
+    ip: 198.51.100.1
+    expect: pass
+  - domain: a2.nested.org
+    sender: sender@a2.nested.org
+    ip: 192.0.2.1
+    expect: pass
+  - domain: a2.nested.org
+    sender: sender@a2.nested.org
+    ip: 198.51.100.1
+    expect: fail
+  - domain: a3.nested.org
+    sender: sender@a3.nested.org
+    ip: 192.0.2.1
+    expect: softfail
+  - domain: a3.nested.org
+    sender: sender@a3.nested.org
+    ip: 198.51.100.1
+    expect: pass
+  - domain: a4.nested.org
+    sender: sender@a4.nested.org
+    ip: 192.0.2.1
+    expect: permerror
+
+---
+name: Include deeply nested qualifiers
+records:
+  spf: leaf.deep.org v=spf1 ip4:192.0.2.0/24 -all
+  spf: pass1.deep.org v=spf1 include:leaf.deep.org -all
+  spf: pass2.deep.org v=spf1 include:pass1.deep.org -all
+  spf: negated1.deep.org v=spf1 -include:leaf.deep.org -all
+  spf: negated2.deep.org v=spf1 include:negated1.deep.org ip4:192.0.2.1 -all
+  spf: negated3.deep.org v=spf1 include:negated1.deep.org -all
+  spf: fail.deep.org v=spf1 -include:pass2.deep.org +all
+  spf: neutral.deep.org v=spf1 ?include:pass2.deep.org +all
+  spf: resume1.deep.org v=spf1 ~include:negated2.deep.org +all
+  spf: resume2.deep.org v=spf1 include:negated3.deep.org ip4:192.0.2.1 -all
+  spf: resume3.deep.org v=spf1 include:negated3.deep.org ~include:pass1.deep.org +all
+  spf: double.deep.org v=spf1 -include:negated1.deep.org ~all
+tests:
+  - domain: fail.deep.org
+    sender: sender@fail.deep.org
+    ip: 192.0.2.1
+    expect: fail
+  - domain: fail.deep.org
+    sender: sender@fail.deep.org
+    ip: 198.51.100.1
+    expect: pass
+  - domain: neutral.deep.org
+    sender: sender@neutral.deep.org
+    ip: 192.0.2.1
+    expect: neutral
+  - domain: resume1.deep.org
+    sender: sender@resume1.deep.org
+    ip: 192.0.2.1
+    expect: softfail
+  - domain: resume1.deep.org
+    sender: sender@resume1.deep.org
+    ip: 198.51.100.1
+    expect: pass
+  - domain: resume2.deep.org
+    sender: sender@resume2.deep.org
+    ip: 192.0.2.1
+    expect: pass
+  - domain: resume2.deep.org
+    sender: sender@resume2.deep.org
+    ip: 198.51.100.1
+    expect: fail
+  - domain: resume3.deep.org
+    sender: sender@resume3.deep.org
+    ip: 192.0.2.1
+    expect: softfail
+  - domain: double.deep.org
+    sender: sender@double.deep.org
+    ip: 192.0.2.1
+    expect: softfail

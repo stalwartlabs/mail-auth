@@ -9,14 +9,14 @@
 
 use super::Dkim2Hash;
 use crate::{
-    crypto::{HashContext, HashImpl, HashOutput, Sha256, Sha512},
+    crypto::{HashContext, HashImpl, HashOutput, Sha256, Sha512, write_buffered},
     dkim::{
         Canonicalization,
         canonicalize::{SpacedTokens, write_relaxed_name},
     },
     headers::{Writable, Writer},
 };
-use std::cmp::Ordering;
+use std::{cmp::Ordering, iter::once};
 
 #[cfg(test)]
 impl crate::crypto::HashAlgorithm {
@@ -30,7 +30,10 @@ impl crate::crypto::HashAlgorithm {
         signed.extend(headers.filter(|(name, _)| !is_non_signed_header(name)));
         signed.reverse();
         signed.sort_by(|(a, _), (b, _)| cmp_ignore_ascii_case(a.trim_ascii(), b.trim_ascii()));
-        self.hash(RelaxedHeaders(&signed))
+        self.hash(&SignedHeaders {
+            fields: signed,
+            recreated: false,
+        })
     }
 
     /// Computes the DKIM2 body hash (§6.1).
@@ -41,8 +44,11 @@ impl crate::crypto::HashAlgorithm {
 
 pub(crate) type Digests = [Option<HashOutput>; Dkim2Hash::COUNT];
 
+pub(crate) type DigestRefs<'x> = [Option<&'x [u8]>; Dkim2Hash::COUNT];
+
 impl Dkim2Hash {
     pub(crate) const COUNT: usize = 2;
+    pub(crate) const ALL: [Dkim2Hash; Self::COUNT] = [Dkim2Hash::Sha256, Dkim2Hash::Sha512];
 
     pub(crate) fn index(self) -> usize {
         match self {
@@ -50,21 +56,57 @@ impl Dkim2Hash {
             Dkim2Hash::Sha512 => 1,
         }
     }
+
+    pub(crate) fn wanted(hashes: impl IntoIterator<Item = Self>) -> [bool; Self::COUNT] {
+        let mut wanted = [false; Self::COUNT];
+        for hash in hashes {
+            if let Some(slot) = wanted.get_mut(hash.index()) {
+                *slot = true;
+            }
+        }
+        wanted
+    }
 }
 
-pub(crate) fn header_digests<'x>(
-    headers: impl IntoIterator<Item = (&'x [u8], &'x [u8])>,
+pub(crate) struct SignedHeaders<'x> {
+    pub(crate) fields: Vec<(&'x [u8], &'x [u8])>,
+    pub(crate) recreated: bool,
+}
+
+impl<'x> SignedHeaders<'x> {
+    pub(crate) fn new(headers: &[(&'x [u8], &'x [u8])]) -> Self {
+        let mut fields = Vec::with_capacity(headers.len());
+        fields.extend(
+            headers
+                .iter()
+                .rev()
+                .copied()
+                .filter(|(name, _)| !is_non_signed_header(name)),
+        );
+        fields.sort_by(|(a, _), (b, _)| cmp_ignore_ascii_case(a.trim_ascii(), b.trim_ascii()));
+        SignedHeaders {
+            fields,
+            recreated: false,
+        }
+    }
+}
+
+impl Writable for &SignedHeaders<'_> {
+    fn write(self, writer: &mut impl Writer) {
+        for &(name, value) in &self.fields {
+            Canonicalization::Relaxed.canonicalize_headers(once((name, value)), writer);
+            if self.recreated && value.last() != Some(&b'\n') {
+                writer.write(b"\r\n");
+            }
+        }
+    }
+}
+
+pub(crate) fn header_digests(
+    headers: &SignedHeaders<'_>,
     wanted: [bool; Dkim2Hash::COUNT],
 ) -> Digests {
-    if wanted == [false; Dkim2Hash::COUNT] {
-        return Default::default();
-    }
-    let headers = headers.into_iter();
-    let mut signed: Vec<(&[u8], &[u8])> = Vec::with_capacity(headers.size_hint().0);
-    signed.extend(headers.filter(|(name, _)| !is_non_signed_header(name)));
-    signed.reverse();
-    signed.sort_by(|(a, _), (b, _)| cmp_ignore_ascii_case(a.trim_ascii(), b.trim_ascii()));
-    digests(RelaxedHeaders(&signed), wanted)
+    digests(headers, wanted)
 }
 
 pub(crate) fn body_digests(body: &[u8], wanted: [bool; Dkim2Hash::COUNT]) -> Digests {
@@ -74,11 +116,11 @@ pub(crate) fn body_digests(body: &[u8], wanted: [bool; Dkim2Hash::COUNT]) -> Dig
     )
 }
 
-fn digests(data: impl Writable, wanted: [bool; Dkim2Hash::COUNT]) -> Digests {
+pub(crate) fn digests(data: impl Writable, wanted: [bool; Dkim2Hash::COUNT]) -> Digests {
     match wanted {
         [true, true] => {
             let mut both = Tee(Sha256::hasher(), Sha512::hasher());
-            data.write(&mut both);
+            write_buffered(data, &mut both);
             [Some(both.0.complete()), Some(both.1.complete())]
         }
         [true, false] => [Some(Sha256::digest(data)), None],
@@ -93,14 +135,6 @@ impl<A: Writer, B: Writer> Writer for Tee<A, B> {
     fn write(&mut self, buf: &[u8]) {
         self.0.write(buf);
         self.1.write(buf);
-    }
-}
-
-struct RelaxedHeaders<'a, 'x>(&'a [(&'x [u8], &'x [u8])]);
-
-impl Writable for RelaxedHeaders<'_, '_> {
-    fn write(self, writer: &mut impl Writer) {
-        Canonicalization::Relaxed.canonicalize_headers(self.0.iter().copied(), writer);
     }
 }
 
@@ -229,7 +263,7 @@ mod test {
     // The single-pass digests equal the per-algorithm hashes.
     #[test]
     fn digests_match_single_hashes() {
-        use super::{Dkim2Hash, body_digests, header_digests};
+        use super::{Dkim2Hash, SignedHeaders, body_digests, header_digests};
 
         let headers: &[(&[u8], &[u8])] = &[
             (b"Subject", b" one \r\n"),
@@ -239,7 +273,7 @@ mod test {
         ];
         let body = b"line one\r\nline  two\r\n\r\n\r\n";
         for wanted in [[true, true], [true, false], [false, true]] {
-            let header = header_digests(headers.iter().copied(), wanted);
+            let header = header_digests(&SignedHeaders::new(headers), wanted);
             let body_hashes = body_digests(body, wanted);
             for (hash, enabled) in [Dkim2Hash::Sha256, Dkim2Hash::Sha512]
                 .into_iter()
@@ -256,7 +290,7 @@ mod test {
             }
         }
         assert_eq!(
-            header_digests(headers.iter().copied(), [false, false]),
+            header_digests(&SignedHeaders::new(headers), [false, false]),
             [None, None]
         );
     }

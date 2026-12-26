@@ -11,7 +11,12 @@
 //! (`application/dns-message`, RFC 8484 Section 4.1).
 
 use super::{DnsEntry, QueryError, QueryResult, ToReverseName};
-use crate::{Error, Instant, MessageAuthenticator, authenticator::DEFAULT_MAX_NEGATIVE_TTL};
+use crate::{
+    Error, Instant, MessageAuthenticator,
+    authenticator::{
+        DEFAULT_MAX_DKIM2_LOOKUP_TIME, DEFAULT_MAX_DKIM2_RECREATED_BODY, DEFAULT_MAX_NEGATIVE_TTL,
+    },
+};
 use hickory_proto::op::{Message, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, RecordType};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -123,6 +128,8 @@ impl MessageAuthenticator {
                 format,
             },
             max_negative_ttl: DEFAULT_MAX_NEGATIVE_TTL,
+            max_dkim2_recreated_body: DEFAULT_MAX_DKIM2_RECREATED_BODY,
+            max_dkim2_lookup_time: DEFAULT_MAX_DKIM2_LOOKUP_TIME,
         }
     }
 

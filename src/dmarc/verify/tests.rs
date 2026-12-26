@@ -9,7 +9,7 @@ use crate::{
     AuthenticatedMessage, DkimOutput, DkimResult, DmarcResult, DnsError, Error,
     MessageAuthenticator, SpfOutput, SpfResult,
     dkim::{DkimError, Signature},
-    dmarc::{DmarcRecord, Policy, Uri},
+    dmarc::{Alignment, DmarcRecord, Policy, Uri},
     dns::cache::test::DummyCaches,
     parse::TxtRecordParser,
 };
@@ -548,6 +548,172 @@ async fn dmarc_tree_walk_query_cap() {
         .await,
         Policy::None,
     );
+}
+
+// Random zones give the policy, record and alignment of a list of every record found.
+#[tokio::test]
+async fn dmarc_tree_walk_matches_list() {
+    type Found<'x> = Vec<(&'x str, &'x str)>;
+
+    fn labels(domain: &str) -> usize {
+        domain.split('.').count()
+    }
+
+    fn suffix(domain: &str, count: usize) -> &str {
+        domain
+            .splitn(labels(domain) - count + 1, '.')
+            .last()
+            .unwrap()
+    }
+
+    fn walk<'x>(zone: &'x [(String, String)], domain: &'x str) -> Found<'x> {
+        let total = labels(domain);
+        let mut found = Vec::new();
+        for count in (1..=total).rev().filter(|c| *c == total || *c <= 7) {
+            let name = suffix(domain, count);
+            if let Some((_, record)) = zone.iter().find(|(owner, _)| owner == name) {
+                found.push((name, record.as_str()));
+                if record.contains("psd=") {
+                    break;
+                }
+            }
+        }
+        found
+    }
+
+    fn organization<'x>(found: &Found<'x>, domain: &'x str) -> &'x str {
+        for (name, record) in found {
+            if record.contains("psd=n") {
+                return name;
+            } else if record.contains("psd=y") && *name != domain {
+                return suffix(domain, labels(name) + 1);
+            }
+        }
+        found.last().map_or(domain, |(name, _)| *name)
+    }
+
+    const POLICIES: [Policy; 3] = [Policy::None, Policy::Quarantine, Policy::Reject];
+
+    let resolver = MessageAuthenticator::new_system_conf().unwrap();
+    let expires = Instant::now() + Duration::new(3200, 0);
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut random = |limit: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 33) as usize % limit
+    };
+    let (mut aligned, mut inherited) = (0, 0);
+    for _ in 0..4000 {
+        let long = 2 + random(9);
+        let from = (0..long).map(|_| ["a", "b"][random(2)]).collect::<Vec<_>>();
+        let from = from.join(".");
+        let mut related = |random: &mut dyn FnMut(usize) -> usize| {
+            let mut domain = suffix(&from, 1 + random(labels(&from))).to_string();
+            for _ in 0..random(4) {
+                domain = format!("{}.{domain}", ["a", "b"][random(2)]);
+            }
+            domain
+        };
+        let senders = [
+            related(&mut random),
+            related(&mut random),
+            related(&mut random),
+        ];
+        let mut zone: Vec<(String, String)> = Vec::new();
+        for domain in senders.iter().chain([&from]) {
+            for count in 1..=labels(domain) {
+                let name = suffix(domain, count);
+                if random(3) == 0 && !zone.iter().any(|(owner, _)| owner == name) {
+                    let policy = |index: usize| ["none", "quarantine", "reject"][index];
+                    zone.push((
+                        name.to_string(),
+                        format!(
+                            "v=DMARC1; p={}; sp={}; np={}; aspf={}; adkim=r{}; rua=mailto:{name}@x",
+                            policy(random(3)),
+                            policy(random(3)),
+                            policy(random(3)),
+                            ["r", "r", "s"][random(3)],
+                            ["", "", "; psd=y", "; psd=n"][random(4)],
+                        ),
+                    ));
+                }
+            }
+        }
+
+        let caches = DummyCaches::new();
+        for (name, record) in &zone {
+            caches.txt_add(
+                format!("_dmarc.{name}."),
+                DmarcRecord::parse(record.as_bytes()).unwrap(),
+                expires,
+            );
+        }
+        let message = format!("From: x@{from}\r\n\r\n");
+        let message = AuthenticatedMessage::parse(message.as_bytes()).unwrap();
+        let signatures = [&senders[1], &senders[2]].map(|domain| Signature {
+            d: domain.clone(),
+            ..Default::default()
+        });
+        let dkim = signatures.each_ref().map(|signature| DkimOutput {
+            result: DkimResult::Pass,
+            signature: Some(signature),
+            report: None,
+            is_atps: false,
+        });
+        let spf = SpfOutput {
+            result: SpfResult::Pass,
+            domain: senders[0].clone(),
+            report: None,
+            explanation: None,
+            identity: None,
+        };
+        let output = resolver
+            .verify_dmarc(caches.parameters(DmarcParameters::new(
+                &message,
+                &dkim,
+                &senders[0],
+                &spf,
+            )))
+            .await;
+
+        let context = format!("{from}, {senders:?}, {zone:?}");
+        let found = walk(&zone, &from);
+        let Some(last) = found.last() else {
+            assert!(output.record().is_none(), "{context}");
+            continue;
+        };
+        let organization_of_author = organization(&found, &from);
+        let own = found.iter().find(|(name, _)| *name == from);
+        let (_, record) = own
+            .or_else(|| found.iter().find(|(n, _)| *n == organization_of_author))
+            .unwrap_or(last);
+        let record = DmarcRecord::parse(record.as_bytes()).unwrap();
+        let policy = if own.is_some() { &record.p } else { &record.np };
+        assert_eq!(output.record().unwrap().rua(), record.rua(), "{context}");
+        assert_eq!(output.policy(), *policy, "{context}");
+        assert!(POLICIES.contains(policy));
+        let is_aligned = |domain: &str, relaxed: bool| {
+            domain == from
+                || relaxed && organization(&walk(&zone, domain), domain) == organization_of_author
+        };
+        let relaxed = record.aspf == Alignment::Relaxed;
+        let expect_spf = is_aligned(&senders[0], relaxed);
+        let expect_dkim = is_aligned(&senders[1], true) || is_aligned(&senders[2], true);
+        assert_eq!(
+            *output.spf_result() == DmarcResult::Pass,
+            expect_spf,
+            "{context}"
+        );
+        assert_eq!(
+            *output.dkim_result() == DmarcResult::Pass,
+            expect_dkim,
+            "{context}"
+        );
+        aligned += usize::from(expect_dkim);
+        inherited += usize::from(own.is_none());
+    }
+    assert!(aligned > 500 && inherited > 500, "{aligned} {inherited}");
 }
 
 async fn verify(

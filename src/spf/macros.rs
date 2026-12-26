@@ -4,14 +4,101 @@
  * SPDX-License-Identifier: Apache-2.0 OR MIT
  */
 
-use super::{Macro, Variable, Variables};
+use super::{Macro, Variable, Variables, verify::MAX_DOMAIN_LEN};
 use crate::SystemTime;
 use crate::dns::{decimal_u8, hex_nibble};
-use std::{borrow::Cow, net::IpAddr};
+use std::{
+    borrow::Cow,
+    io::{Cursor, Write},
+    net::IpAddr,
+};
 
 const DEFAULT_DELIMITERS: u64 = 1u64 << (b'.' - b'+');
 const LAST_DELIMITER: u8 = b'_' - b'+';
 const POSTMASTER: &[u8] = b"postmaster";
+const VALUE_BUF_LEN: usize = POSTMASTER.len() + 1 + MAX_DOMAIN_LEN;
+
+type ValueBuf = [u8; VALUE_BUF_LEN];
+
+pub(super) trait MacroValues<'x>: Copy {
+    fn stored(self, name: Variable) -> Option<&'x [u8]>;
+    fn write(self, name: Variable, buf: &mut ValueBuf) -> &[u8];
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CheckValues<'x> {
+    pub ip: IpAddr,
+    pub sender: &'x str,
+    pub checked_domain: &'x str,
+    pub helo_domain: &'x str,
+    pub host_domain: &'x str,
+    pub validated_domain: &'x [u8],
+    pub domain: &'x str,
+}
+
+impl<'x> CheckValues<'x> {
+    pub(super) fn at<'y>(self, domain: &'y str, validated_domain: &'y [u8]) -> CheckValues<'y>
+    where
+        'x: 'y,
+    {
+        CheckValues {
+            domain,
+            validated_domain,
+            ..self
+        }
+    }
+}
+
+impl<'x> MacroValues<'x> for CheckValues<'x> {
+    fn stored(self, name: Variable) -> Option<&'x [u8]> {
+        Some(match name {
+            Variable::Sender if !self.sender.is_empty() => self.sender.as_bytes(),
+            Variable::SenderLocalPart => match self.sender.split_once('@') {
+                Some((local_part, _)) if !local_part.is_empty() => local_part.as_bytes(),
+                None if !self.sender.is_empty() => b"",
+                _ => POSTMASTER,
+            },
+            Variable::SenderDomainPart => match self.sender.split_once('@') {
+                Some((_, domain)) => domain.as_bytes(),
+                None if self.sender.is_empty() => self.checked_domain.as_bytes(),
+                None => b"",
+            },
+            Variable::Domain => self.domain.as_bytes(),
+            Variable::ValidatedDomain => self.validated_domain,
+            Variable::IpVersion => ip_version(&self.ip),
+            Variable::HeloDomain => self.helo_domain.as_bytes(),
+            Variable::HostDomain => self.host_domain.as_bytes(),
+            Variable::Sender | Variable::Ip | Variable::SmtpIp | Variable::CurrentTime => {
+                return None;
+            }
+        })
+    }
+
+    fn write(self, name: Variable, buf: &mut ValueBuf) -> &[u8] {
+        match (name, self.ip) {
+            (Variable::Sender, _) => {
+                write_value(buf, format_args!("postmaster@{}", self.checked_domain))
+            }
+            (Variable::CurrentTime, _) => write_value(buf, format_args!("{}", current_time())),
+            (Variable::SmtpIp, IpAddr::V6(ip)) => write_value(buf, format_args!("{ip}")),
+            _ => write_dotted_ip(buf, &self.ip),
+        }
+    }
+}
+
+impl<'x> MacroValues<'x> for &'x Variables<'_> {
+    fn stored(self, name: Variable) -> Option<&'x [u8]> {
+        let value = self.vars[name as usize].as_ref();
+        (!value.is_empty()
+            || !self.current_time_on_demand
+            || !matches!(name, Variable::CurrentTime))
+        .then_some(value)
+    }
+
+    fn write(self, _: Variable, buf: &mut ValueBuf) -> &[u8] {
+        write_value(buf, format_args!("{}", current_time()))
+    }
+}
 
 impl Macro {
     /// Expands the macro string using `vars` (RFC 7208, Section 7.3).
@@ -27,6 +114,15 @@ impl Macro {
         default: &'x str,
         fqdn: bool,
     ) -> Cow<'z, str> {
+        self.expand(vars, default, fqdn)
+    }
+
+    pub(super) fn expand<'x>(
+        &'x self,
+        values: impl MacroValues<'x>,
+        default: &'x str,
+        fqdn: bool,
+    ) -> Cow<'x, str> {
         match self {
             Macro::Literal(literal) => std::str::from_utf8(literal).unwrap_or_default().into(),
             Macro::Variable {
@@ -35,7 +131,17 @@ impl Macro {
                 reverse,
                 escape,
                 delimiters,
-            } => match vars.get(*letter, *num_parts, *reverse, *escape, fqdn, *delimiters) {
+            } => match expand_variable(
+                values,
+                *letter,
+                Transform {
+                    num_parts: *num_parts,
+                    reverse: *reverse,
+                    escape: *escape,
+                    fqdn,
+                    delimiters: *delimiters,
+                },
+            ) {
                 Cow::Borrowed(bytes) => std::str::from_utf8(bytes).unwrap_or_default().into(),
                 Cow::Owned(bytes) => String::from_utf8(bytes).unwrap_or_default().into(),
             },
@@ -61,8 +167,9 @@ impl Macro {
                             escape,
                             delimiters,
                         } => {
-                            vars.append(
+                            append_value(
                                 &mut result,
+                                values,
                                 *letter,
                                 Transform {
                                     num_parts: *num_parts,
@@ -109,34 +216,15 @@ impl<'x> Variables<'x> {
 
     /// Sets the `i`, `v` and `c` macros from the client IP address.
     pub fn set_ip(&mut self, value: &IpAddr) {
-        let (v, i, c): (&'static [u8], Vec<u8>, Vec<u8>) = match value {
-            IpAddr::V4(ip) => {
-                let mut dotted = Vec::with_capacity(15);
-                let mut buf = [0u8; 3];
-                for octet in ip.octets() {
-                    if !dotted.is_empty() {
-                        dotted.push(b'.');
-                    }
-                    dotted.extend_from_slice(decimal_u8(octet, &mut buf));
-                }
-                (b"in-addr", dotted.clone(), dotted)
-            }
-            IpAddr::V6(ip) => {
-                let mut segments = Vec::with_capacity(63);
-                for segment in ip.segments() {
-                    for shift in [12u32, 8, 4, 0] {
-                        if !segments.is_empty() {
-                            segments.push(b'.');
-                        }
-                        segments.push(hex_nibble((segment >> shift) as u8));
-                    }
-                }
-                (b"ip6", segments, ip.to_string().into_bytes())
-            }
-        };
-        self.vars[Variable::IpVersion as usize] = v.into();
-        self.vars[Variable::Ip as usize] = i.into();
-        self.vars[Variable::SmtpIp as usize] = c.into();
+        let mut buf = [0; VALUE_BUF_LEN];
+        let dotted = write_dotted_ip(&mut buf, value).to_vec();
+        self.vars[Variable::SmtpIp as usize] = match value {
+            IpAddr::V4(_) => dotted.clone(),
+            IpAddr::V6(ip) => ip.to_string().into_bytes(),
+        }
+        .into();
+        self.vars[Variable::Ip as usize] = dotted.into();
+        self.vars[Variable::IpVersion as usize] = ip_version(value).into();
     }
 
     /// Sets the `s` macro and, when the value contains `@`, the `l` (local
@@ -200,39 +288,54 @@ impl<'x> Variables<'x> {
         fqdn: bool,
         delimiters: u64,
     ) -> Cow<'_, [u8]> {
-        let transform = Transform {
-            num_parts,
-            reverse,
-            escape,
-            fqdn,
-            delimiters,
-        };
-        let var: &[u8] = self.vars[name as usize].as_ref();
-        if var.is_empty() && self.current_time_on_demand && matches!(name, Variable::CurrentTime) {
-            let now = current_time();
-            if transform.is_verbatim() {
-                return Cow::Owned(now);
-            }
-            let mut result = Vec::with_capacity(transform.capacity_for(&now));
-            append_transformed(&mut result, &now, transform);
-            return Cow::Owned(result);
-        }
-        if var.is_empty() || transform.is_verbatim() {
-            return Cow::Borrowed(var);
-        }
-
-        let mut result = Vec::with_capacity(transform.capacity_for(var));
-        append_transformed(&mut result, var, transform);
-        Cow::Owned(result)
+        expand_variable(
+            self,
+            name,
+            Transform {
+                num_parts,
+                reverse,
+                escape,
+                fqdn,
+                delimiters,
+            },
+        )
     }
+}
 
-    fn append(&self, result: &mut Vec<u8>, name: Variable, transform: Transform) {
-        let var: &[u8] = self.vars[name as usize].as_ref();
-        if var.is_empty() && self.current_time_on_demand && matches!(name, Variable::CurrentTime) {
-            append_variable(result, &current_time(), transform);
-        } else {
-            append_variable(result, var, transform);
+fn expand_variable<'x>(
+    values: impl MacroValues<'x>,
+    name: Variable,
+    transform: Transform,
+) -> Cow<'x, [u8]> {
+    let mut buf;
+    let value = match values.stored(name) {
+        Some(value) if value.is_empty() || transform.is_verbatim() => {
+            return Cow::Borrowed(value);
         }
+        Some(value) => value,
+        None => {
+            buf = [0; VALUE_BUF_LEN];
+            values.write(name, &mut buf)
+        }
+    };
+    let mut result = Vec::with_capacity(transform.capacity_for(value));
+    append_variable(&mut result, value, transform);
+    Cow::Owned(result)
+}
+
+fn append_value<'x>(
+    result: &mut Vec<u8>,
+    values: impl MacroValues<'x>,
+    name: Variable,
+    transform: Transform,
+) {
+    match values.stored(name) {
+        Some(value) => append_variable(result, value, transform),
+        None => append_variable(
+            result,
+            values.write(name, &mut [0; VALUE_BUF_LEN]),
+            transform,
+        ),
     }
 }
 
@@ -309,22 +412,54 @@ fn append_transformed(result: &mut Vec<u8>, var: &[u8], transform: Transform) {
     }
 }
 
-fn current_time() -> Vec<u8> {
-    let mut seconds = SystemTime::now()
+fn current_time() -> u64 {
+    SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let mut buf = [0u8; 20];
+        .unwrap_or(0)
+}
+
+fn ip_version(ip: &IpAddr) -> &'static [u8] {
+    match ip {
+        IpAddr::V4(_) => b"in-addr",
+        IpAddr::V6(_) => b"ip6",
+    }
+}
+
+fn write_value<'b>(buf: &'b mut ValueBuf, value: std::fmt::Arguments<'_>) -> &'b [u8] {
+    let mut cursor = Cursor::new(buf.as_mut_slice());
+    let _ = cursor.write_fmt(value);
+    let len = cursor.position() as usize;
+    buf.get(..len).unwrap_or_default()
+}
+
+fn write_dotted_ip<'b>(buf: &'b mut ValueBuf, ip: &IpAddr) -> &'b [u8] {
     let mut len = 0;
-    for slot in buf.iter_mut().rev() {
-        *slot = b'0' + (seconds % 10) as u8;
-        len += 1;
-        seconds /= 10;
-        if seconds == 0 {
-            break;
+    let mut push = |bytes: &[u8]| {
+        if let Some(slot) = buf.get_mut(len..len + bytes.len()) {
+            slot.copy_from_slice(bytes);
+            len += bytes.len();
+        }
+    };
+    match ip {
+        IpAddr::V4(ip) => {
+            for (pos, octet) in ip.octets().into_iter().enumerate() {
+                if pos > 0 {
+                    push(b".");
+                }
+                push(decimal_u8(octet, &mut [0; 3]));
+            }
+        }
+        IpAddr::V6(ip) => {
+            for (pos, octet) in ip.octets().into_iter().enumerate() {
+                if pos > 0 {
+                    push(b".");
+                }
+                push(&[hex_nibble(octet >> 4), b'.', hex_nibble(octet)]);
+            }
         }
     }
-    buf[buf.len() - len..].to_vec()
+    buf.get(..len).unwrap_or_default()
 }
 
 #[inline(always)]
@@ -350,9 +485,109 @@ mod test {
     use std::net::IpAddr;
 
     use crate::spf::{
-        Variables,
+        Macro, Variable, Variables,
+        macros::{CheckValues, DEFAULT_DELIMITERS},
         parse::{MacroKind, SPFParser},
     };
+
+    // The values read on demand by check_host() expand like the ones stored in Variables.
+    #[test]
+    fn check_values_match_variables() {
+        const LETTERS: [Variable; 10] = [
+            Variable::Sender,
+            Variable::SenderLocalPart,
+            Variable::SenderDomainPart,
+            Variable::Domain,
+            Variable::Ip,
+            Variable::ValidatedDomain,
+            Variable::IpVersion,
+            Variable::HeloDomain,
+            Variable::SmtpIp,
+            Variable::HostDomain,
+        ];
+        let long_domain = format!("{}com", "abcdefg.".repeat(31));
+        for checked_domain in ["checked.example.org", "a@b.example.org", &long_domain] {
+            for sender in [
+                "",
+                "a.b-c@o.example.org",
+                "@o.org",
+                "nobody",
+                "a@b@c.org",
+                "@",
+            ] {
+                for ip in ["192.0.2.3", "0.10.255.100", "2001:db8::cb01", "::"] {
+                    let ip = ip.parse::<IpAddr>().unwrap();
+                    let values = CheckValues {
+                        ip,
+                        sender,
+                        checked_domain,
+                        helo_domain: "helo.example.org",
+                        host_domain: "",
+                        validated_domain: b"mx.example.org",
+                        domain: "sub.current.example.org",
+                    };
+                    let postmaster = format!("postmaster@{checked_domain}");
+                    let mut vars = Variables::new();
+                    vars.set_ip(&ip);
+                    vars.set_sender(if sender.is_empty() {
+                        postmaster.as_bytes()
+                    } else {
+                        sender.as_bytes()
+                    });
+                    vars.set_helo_domain("helo.example.org".as_bytes());
+                    vars.set_host_domain("".as_bytes());
+                    vars.set_validated_domain("mx.example.org".as_bytes());
+                    vars.set_domain("sub.current.example.org".as_bytes());
+
+                    for letter in LETTERS {
+                        for (num_parts, reverse, escape, delimiters) in [
+                            (0, false, false, DEFAULT_DELIMITERS),
+                            (2, false, false, DEFAULT_DELIMITERS),
+                            (0, true, false, DEFAULT_DELIMITERS),
+                            (1, true, true, DEFAULT_DELIMITERS << 1 | 0b100),
+                            (0, false, true, DEFAULT_DELIMITERS),
+                        ] {
+                            let variable = Macro::Variable {
+                                letter,
+                                num_parts,
+                                reverse,
+                                escape,
+                                delimiters,
+                            };
+                            let list = Macro::List(Box::new([
+                                Macro::Literal(Box::from(b"x.".as_slice())),
+                                variable.clone(),
+                            ]));
+                            for item in [variable, list] {
+                                for fqdn in [false, true] {
+                                    assert_eq!(
+                                        item.expand(values, "", fqdn),
+                                        item.eval(&vars, "", fqdn),
+                                        "{item:?} {sender:?} {ip}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // The time is written when it is needed, unless it was set.
+    #[test]
+    fn expand_current_time() {
+        let time = Macro::Variable {
+            letter: Variable::CurrentTime,
+            num_parts: 0,
+            reverse: false,
+            escape: false,
+            delimiters: DEFAULT_DELIMITERS,
+        };
+        let vars = Variables::new();
+        assert!(time.eval(&vars, "", true).parse::<u64>().unwrap() > 1_700_000_000);
+        assert_eq!(time.eval(&Variables::default(), "", true), "");
+    }
 
     #[test]
     fn expand_macro() {

@@ -9,7 +9,7 @@ use super::{
 };
 use crate::dkim2::{ChainBinding, Dkim2Output, Dkim2Signed, Verification};
 use crate::{
-    AuthenticatedMessage, Dkim2Result, DnsError, Error, MessageAuthenticator,
+    AuthenticatedMessage, Dkim2Result, DnsError, Error, MessageAuthenticator, ResolverCache,
     crypto::{DkimKey, Ed25519Key, MlDsa44Key, RsaKey, Sha256, SigningKey},
     dkim::{DkimError, DomainKey},
     dkim2::{Dkim2Error, Dkim2Hash, Dkim2Signer, DomainPolicy, Flag, Hop},
@@ -21,6 +21,8 @@ use crate::{
 use encodify::base64;
 use rustls_pki_types::{PrivateKeyDer, pem::PemObject};
 use std::{
+    borrow::Borrow,
+    hash::Hash,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -2555,9 +2557,9 @@ async fn validity_proof_is_bound_to_raw_fields() {
         .unwrap();
 }
 
-// §14.6 note: a key that cannot be fetched is a TEMPERROR, but it does not hide a FAIL found elsewhere.
+// §14.6 note: a key that cannot be fetched is a TEMPERROR, whatever the hashes, but it does not hide the FAIL of another signature.
 #[tokio::test]
-async fn temp_error_does_not_hide_fail() {
+async fn temp_error_hides_only_hash_mismatch() {
     let original = original();
     let signed = signer("test1.dkim2.com")
         .hybrid_key(load_rsa("test1.dkim2.com", "sel1"), "unreachable")
@@ -2600,7 +2602,293 @@ async fn temp_error_does_not_hide_fail() {
         Dkim2Result::TempError(Error::Dkim2(Dkim2Error::PublicKeyFetch { i: 1, .. }))
     ));
     message.extend_from_slice(b"tampered\r\n");
-    assert!(matches!(verify(message).await, Dkim2Result::Fail(_)));
+    assert!(matches!(
+        verify(message).await,
+        Dkim2Result::TempError(Error::Dkim2(Dkim2Error::PublicKeyFetch { i: 1, .. }))
+    ));
+
+    let (message, _) = revised_chain(1);
+    let caches = load_caches();
+    let valid_until = Instant::now() + Duration::new(3600, 0);
+    caches.txt_add(
+        "ed25519._domainkey.test1.dkim2.com.",
+        TxtRecord::Error(Error::Dns(DnsError::Resolver("timeout".into()))),
+        valid_until,
+    );
+    caches.txt_add(
+        "ed25519._domainkey.test2.dkim2.com.",
+        other_ed25519_key(),
+        valid_until,
+    );
+    assert_eq!(
+        verify_chain_with(&resolver, &caches, &message).await,
+        fail(Dkim2Error::IncorrectSignature {
+            i: 2,
+            selector: "ed25519".into(),
+        })
+    );
+}
+
+fn other_ed25519_key() -> DomainKey {
+    let dns = std::fs::read(resource(&["dns.json"])).unwrap();
+    let dns: serde_json::Value = serde_json::from_slice(&dns).unwrap();
+    let record = &dns["test3.dkim2.com"]["ed25519._domainkey"][0][1];
+    DomainKey::parse(record.as_str().unwrap().as_bytes()).unwrap()
+}
+
+/// A message signed by test1.dkim2.com and revised `revisions` times by
+/// test2.dkim2.com, each time with one more body line; also returns the
+/// length of all its earlier bodies.
+fn revised_chain(revisions: usize) -> (Vec<u8>, u64) {
+    let headers = "From: sender@test1.dkim2.com\r\nTo: r@example.com\r\n\r\n";
+    let mut body = "a line\r\n".repeat(100);
+    let mut earlier = 0;
+    let original = format!("{headers}{body}").into_bytes();
+    let mut message = prepend(
+        &signer("test1.dkim2.com")
+            .sign_at(
+                original.as_slice(),
+                Hop::real("sender@test1.dkim2.com", ["relay@test2.dkim2.com"]),
+                None,
+                NOW,
+            )
+            .unwrap(),
+        &original,
+    );
+    for revision in 1..=revisions {
+        earlier += body.len() as u64;
+        body.push_str("footer\r\n");
+        let recipient = if revision == revisions {
+            "recipient@example.com"
+        } else {
+            "relay@test2.dkim2.com"
+        };
+        let mut modified = message.clone();
+        modified.extend_from_slice(b"footer\r\n");
+        message = prepend(
+            &signer("test2.dkim2.com")
+                .out_of_band_arrangement()
+                .sign_revised_at(
+                    &message,
+                    &modified,
+                    Hop::real("relay@test2.dkim2.com", [recipient]),
+                    None,
+                    NOW,
+                )
+                .unwrap(),
+            &modified,
+        );
+    }
+    (message, earlier)
+}
+
+/// Answers from `caches`, each time after `delay`.
+struct SlowTxtCache<'x> {
+    caches: &'x DummyCaches,
+    delay: Duration,
+}
+
+impl ResolverCache<Box<str>, TxtRecord> for SlowTxtCache<'_> {
+    fn get<Q>(&self, name: &Q) -> Option<TxtRecord>
+    where
+        Box<str>: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        std::thread::sleep(self.delay);
+        self.caches.txt.get(name)
+    }
+
+    fn remove<Q>(&self, name: &Q) -> Option<TxtRecord>
+    where
+        Box<str>: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.caches.txt.remove(name)
+    }
+
+    fn insert(&self, key: Box<str>, value: TxtRecord, valid_until: Instant) {
+        self.caches.txt.insert(key, value, valid_until);
+    }
+}
+
+// Once the time is over, no key and no policy is looked up, and the result is a TEMPERROR.
+#[tokio::test]
+async fn lookup_time_limit() {
+    let caches = load_caches();
+    let (chain, _) = revised_chain(1);
+    let raw = b"From: sender@dkim2.com\r\nTo: r@example.com\r\n\r\nbody\r\n";
+    let subdomain = prepend(
+        &signer("test1.dkim2.com")
+            .allow_from_subdomain()
+            .sign_at(
+                raw.as_slice(),
+                Hop::real("relay@test1.dkim2.com", ["recipient@example.com"]),
+                None,
+                NOW,
+            )
+            .unwrap(),
+        raw,
+    );
+    let key_fetch = |i| Dkim2Error::PublicKeyFetch {
+        i,
+        selector: "ed25519".into(),
+    };
+    let policy_fetch = Dkim2Error::PolicyFetch {
+        i: 1,
+        domain: "dkim2.com".into(),
+    };
+    let temp = |error| Dkim2Result::TempError(Error::Dkim2(error));
+    let time = Duration::from_millis;
+    for (message, mail_from, delay, limit, expected) in [
+        (&chain, "relay@test2.dkim2.com", 0, 0, temp(key_fetch(1))),
+        (
+            &chain,
+            "relay@test2.dkim2.com",
+            300,
+            200,
+            temp(key_fetch(2)),
+        ),
+        (
+            &chain,
+            "relay@test2.dkim2.com",
+            1,
+            60_000,
+            Dkim2Result::Pass,
+        ),
+        (
+            &subdomain,
+            "relay@test1.dkim2.com",
+            300,
+            200,
+            temp(policy_fetch),
+        ),
+        (
+            &subdomain,
+            "relay@test1.dkim2.com",
+            1,
+            60_000,
+            Dkim2Result::Pass,
+        ),
+    ] {
+        let resolver = MessageAuthenticator::new_system_conf()
+            .unwrap()
+            .with_max_dkim2_lookup_time(time(limit));
+        let message = AuthenticatedMessage::parse(message).unwrap();
+        let output = resolver
+            .verify_dkim2_(
+                &message,
+                Envelope::new(mail_from, ["recipient@example.com"]),
+                Some(&SlowTxtCache {
+                    caches: &caches,
+                    delay: time(delay),
+                }),
+                NOW,
+                true,
+                Verification::Full,
+            )
+            .await;
+        assert_eq!(output.result(), &expected, "{mail_from}, {delay}, {limit}");
+    }
+}
+
+async fn verify_chain_with(
+    resolver: &MessageAuthenticator,
+    caches: &DummyCaches,
+    message: &[u8],
+) -> Dkim2Result {
+    let message = AuthenticatedMessage::parse(message).unwrap();
+    let params = caches.parameters(&message);
+    resolver
+        .verify_dkim2_(
+            &message,
+            Envelope::new("relay@test2.dkim2.com", ["recipient@example.com"]),
+            params.txt_cache(),
+            NOW,
+            true,
+            Verification::Full,
+        )
+        .await
+        .result()
+        .clone()
+}
+
+// §14.5 to §14.7: a missing key or a wrong signature is reported before a wrong hash.
+#[tokio::test]
+async fn signatures_are_checked_before_hashes() {
+    let resolver = MessageAuthenticator::new_system_conf().unwrap();
+    let (mut message, _) = revised_chain(1);
+    message.extend_from_slice(b"tampered\r\n");
+    let caches = load_caches();
+    assert_eq!(
+        verify_chain_with(&resolver, &caches, &message).await,
+        fail(Dkim2Error::BodyHashMismatch {
+            m: 2,
+            hash: Dkim2Hash::Sha256,
+        })
+    );
+    let valid_until = Instant::now() + Duration::new(3600, 0);
+    caches.txt_add(
+        "ed25519._domainkey.test1.dkim2.com.",
+        other_ed25519_key(),
+        valid_until,
+    );
+    assert_eq!(
+        verify_chain_with(&resolver, &caches, &message).await,
+        fail(Dkim2Error::IncorrectSignature {
+            i: 1,
+            selector: "ed25519".into(),
+        })
+    );
+    assert_eq!(
+        verify_chain_with(&resolver, &DummyCaches::new(), &message).await,
+        perm(Dkim2Error::PublicKeyMissing {
+            i: 1,
+            selector: "ed25519".into(),
+        })
+    );
+}
+
+// Only recreated bodies count towards the limit, all of them together.
+#[tokio::test]
+async fn recreated_body_limit() {
+    let caches = load_caches();
+    for revisions in [1, 3] {
+        let (message, earlier) = revised_chain(revisions);
+        for (limit, expected) in [
+            (u64::MAX, Dkim2Result::Pass),
+            (earlier, Dkim2Result::Pass),
+            (earlier - 1, perm(Dkim2Error::BodyNotAvailable(2))),
+            (0, perm(Dkim2Error::BodyNotAvailable(revisions as u32 + 1))),
+        ] {
+            let resolver = MessageAuthenticator::new_system_conf()
+                .unwrap()
+                .with_max_dkim2_recreated_body(limit);
+            assert_eq!(
+                verify_chain_with(&resolver, &caches, &message).await,
+                expected,
+                "{revisions}, {limit}"
+            );
+        }
+    }
+
+    let resolver = MessageAuthenticator::new_system_conf()
+        .unwrap()
+        .with_max_dkim2_recreated_body(0);
+    let raw = std::fs::read(resource(&["expected", "simple-ed25519.eml"])).unwrap();
+    let message = AuthenticatedMessage::parse(&raw).unwrap();
+    let params = caches.parameters(&message);
+    let (mail_from, rcpt_to) = top_envelope("simple-ed25519.eml");
+    let output = resolver
+        .verify_dkim2_(
+            &message,
+            Envelope::new(mail_from, rcpt_to),
+            params.txt_cache(),
+            NOW,
+            true,
+            Verification::Full,
+        )
+        .await;
+    assert_eq!(output.result(), &Dkim2Result::Pass);
 }
 
 mod streamed {
@@ -2682,7 +2970,7 @@ mod streamed {
             .unwrap();
         assert_eq!(
             signer("test2.dkim2.com")
-                .sign_message_at(&parsed1, None, hop2(), Some(&proof1), NOW)
+                .sign_message_at(&parsed1, None, hop2(), Some(&proof1), NOW, None)
                 .unwrap(),
             expected
         );
@@ -2701,7 +2989,7 @@ mod streamed {
             assert_eq!(proof.result(), &Dkim2Result::Pass, "{:?}", proof.error());
 
             let signed = signer("test2.dkim2.com")
-                .sign_message_at(&message, None, hop2(), Some(&proof), NOW)
+                .sign_message_at(&message, None, hop2(), Some(&proof), NOW, None)
                 .unwrap();
             assert_eq!(signed, expected, "chunk {chunk}");
             assert!(signed.message_instance.is_none());
@@ -2764,13 +3052,13 @@ mod streamed {
 
             let forwarded = streamed.message_with_headers(extra).unwrap();
             let signed = signer("test2.dkim2.com")
-                .sign_message_at(&forwarded, Some(&original), hop2(), Some(&proof), NOW)
+                .sign_message_at(&forwarded, Some(&original), hop2(), Some(&proof), NOW, None)
                 .unwrap();
             assert_eq!(signed, expected, "chunk {chunk}");
 
             assert_eq!(
                 signer("test2.dkim2.com")
-                    .sign_message_at(&forwarded, None, hop2(), Some(&proof), NOW)
+                    .sign_message_at(&forwarded, None, hop2(), Some(&proof), NOW, None)
                     .unwrap_err(),
                 Error::Dkim2(Dkim2Error::HeaderHashMismatch {
                     m: 1,
@@ -2793,7 +3081,7 @@ mod streamed {
             let message = undeclared.message();
             assert_eq!(
                 signer("test1.dkim2.com")
-                    .sign_message_at(&message, None, hop1(), None, NOW)
+                    .sign_message_at(&message, None, hop1(), None, NOW, None)
                     .unwrap_err(),
                 Error::BodyNotAvailable,
                 "chunk {chunk}"
@@ -2817,7 +3105,7 @@ mod streamed {
             let message = declared.message();
             assert_eq!(
                 signer("test1.dkim2.com")
-                    .sign_message_at(&message, None, hop1(), None, NOW)
+                    .sign_message_at(&message, None, hop1(), None, NOW, None)
                     .unwrap(),
                 expected,
                 "chunk {chunk}"
@@ -2825,7 +3113,7 @@ mod streamed {
             assert_eq!(
                 signer("test1.dkim2.com")
                     .hashes([Dkim2Hash::Sha512])
-                    .sign_message_at(&message, None, hop1(), None, NOW)
+                    .sign_message_at(&message, None, hop1(), None, NOW, None)
                     .unwrap_err(),
                 Error::BodyNotAvailable
             );
@@ -2927,7 +3215,7 @@ mod streamed {
         for modified in [&changed, &buffered, &replaced] {
             assert_eq!(
                 signer("test2.dkim2.com")
-                    .sign_message_at(modified, Some(&original), hop2(), Some(&proof), NOW)
+                    .sign_message_at(modified, Some(&original), hop2(), Some(&proof), NOW, None)
                     .unwrap_err(),
                 Error::BodyNotAvailable
             );
@@ -3071,7 +3359,7 @@ async fn verify_sibling_from_is_not_authentic() {
     );
 }
 
-// A key temperror does not hide a strict FAIL, and another type's cached entry is re-queried.
+// A key temperror ends the check before the policy lookup, and another type's cached entry is re-queried.
 #[tokio::test]
 async fn verify_subdomain_policy_precedence_and_cache() {
     let raw = b"From: sender@dkim2.com\r\nTo: r@example.com\r\n\r\nbody\r\n";
@@ -3111,10 +3399,10 @@ async fn verify_subdomain_policy_precedence_and_cache() {
         .await;
     assert_eq!(
         output.result(),
-        &fail(Dkim2Error::FromSubdomainForbidden {
+        &Dkim2Result::TempError(Error::Dkim2(Dkim2Error::PublicKeyFetch {
             i: 1,
-            domain: "dkim2.com".into(),
-        })
+            selector: "ed25519".into(),
+        }))
     );
 
     let caches = load_caches();

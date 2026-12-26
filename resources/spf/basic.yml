@@ -105,6 +105,17 @@ records:
   ptr: 10.0.0.11 h1.test.org, h2.test.org., h3.test.org., h4.test.org, h5.test.org, h6.test.org, h7.test.org, h8.test.org, h9.test.org, h10.test.org, h11.test.org
   a: h1.test.org 10.0.0.1
   a: h11.test.org 10.0.0.11
+  a: t1.org 10.0.0.99
+  a: t2.org 10.0.0.99
+  a: t3.org 10.0.0.99
+  a: t4.org 10.0.0.99
+  a: t5.org 10.0.0.99
+  a: t6.org 10.0.0.99
+  a: t7.org 10.0.0.99
+  a: t8.org 10.0.0.99
+  a: t9.org 10.0.0.99
+  a: t10.org 10.0.0.99
+  a: t11.org 10.0.0.99
 tests:
   - domain: ok.test.org
     sender: sender@ok.test.org

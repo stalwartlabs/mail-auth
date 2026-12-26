@@ -15,6 +15,7 @@ use crate::{
     crypto::{HashAlgorithm, SigningKey},
     headers::{ChainedHeaderIterator, HeaderIterator, HeaderStream, Writable, Writer},
 };
+use std::cell::OnceCell;
 
 impl<T: SigningKey> DkimSigner<T, Ready> {
     /// Signs a complete RFC 5322 message (headers and body).
@@ -66,7 +67,8 @@ impl<T: SigningKey> DkimSigner<T, Ready> {
     /// headers prepended to a stored message.
     ///
     /// The chunks are read as if concatenated; otherwise identical to
-    /// [`sign`](DkimSigner::sign).
+    /// [`sign`](DkimSigner::sign). When a chunk ends inside a header field or
+    /// inside the body, the rest of the message is copied into one buffer.
     ///
     /// # Errors
     ///
@@ -78,8 +80,9 @@ impl<T: SigningKey> DkimSigner<T, Ready> {
         &self,
         chunks: impl IntoIterator<Item = &'x [u8]>,
     ) -> crate::Result<Signature> {
+        let joined = OnceCell::new();
         self.sign_stream(
-            ChainedHeaderIterator::new(chunks.into_iter()),
+            ChainedHeaderIterator::new(chunks.into_iter().map(|chunk| -> &[u8] { chunk }), &joined),
             SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -127,7 +130,40 @@ impl<T: SigningKey> DkimSigner<T, Ready> {
     ) -> crate::Result<Signature> {
         self.sign_stream_inner(
             HeaderIterator::new(message),
-            Some(body_hash),
+            || Some(body_hash),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        )
+    }
+
+    /// Signs a message supplied as consecutive chunks using a body hash
+    /// computed earlier with
+    /// [`compute_body_hash`](DkimSigner::compute_body_hash).
+    ///
+    /// Otherwise identical to [`sign_chained`](DkimSigner::sign_chained).
+    /// When extra headers are prepended to a message, pass the body hash of
+    /// that message: header chunks do not change its body. The body hash is
+    /// not checked against the message: it must be the hash of this message's
+    /// body, or the signature will not verify. It is ignored, and the body is
+    /// hashed again, when it was computed with a different body
+    /// canonicalization or hash algorithm than this signer's, or when a chunk
+    /// other than the last ends inside a header field or inside the body.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`sign`](DkimSigner::sign).
+    #[inline(always)]
+    pub fn sign_chained_with_body_hash<'x>(
+        &self,
+        chunks: impl IntoIterator<Item = &'x [u8]>,
+        body_hash: &BodyHash,
+    ) -> crate::Result<Signature> {
+        let joined = OnceCell::new();
+        self.sign_stream_inner(
+            ChainedHeaderIterator::new(chunks.into_iter().map(|chunk| -> &[u8] { chunk }), &joined),
+            || joined.get().is_none().then_some(body_hash),
             SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -141,13 +177,13 @@ impl<T: SigningKey> DkimSigner<T, Ready> {
         message: impl HeaderStream<'x>,
         now: u64,
     ) -> crate::Result<Signature> {
-        self.sign_stream_inner(message, None, now)
+        self.sign_stream_inner(message, || None, now)
     }
 
-    fn sign_stream_inner<'x>(
+    fn sign_stream_inner<'x, 'y>(
         &self,
         message: impl HeaderStream<'x>,
-        body_hash: Option<&BodyHash>,
+        body_hash: impl FnOnce() -> Option<&'y BodyHash>,
         now: u64,
     ) -> crate::Result<Signature> {
         if !self.template.a.is_dkim1()
@@ -167,7 +203,8 @@ impl<T: SigningKey> DkimSigner<T, Ready> {
         }
 
         let mut signature = self.template.clone();
-        signature.bh = match body_hash.filter(|body_hash| body_hash.is_compatible(&self.template)) {
+        signature.bh = match body_hash().filter(|body_hash| body_hash.is_compatible(&self.template))
+        {
             Some(body_hash) => body_hash.as_bytes().to_vec(),
             None => self.key.hash(canonical_body).as_ref().to_vec(),
         };
@@ -214,7 +251,7 @@ pub(crate) mod test {
             AtpsRecord, Canonicalization, DkimReportRecord, DkimSigner, HashAlgorithm, Signature,
         },
         dns::cache::test::DummyCaches,
-        headers::HeaderIterator,
+        headers::{ChainedHeaderIterator, HeaderIterator},
         parse::TxtRecordParser,
     };
     use core::str;
@@ -771,7 +808,7 @@ pub(crate) mod test {
                             rsa.sign_stream(HeaderIterator::new(message), 311923920),
                             rsa.sign_stream_inner(
                                 HeaderIterator::new(message),
-                                Some(signer_hash),
+                                || Some(signer_hash),
                                 311923920,
                             ),
                         ),
@@ -779,7 +816,7 @@ pub(crate) mod test {
                             ed.sign_stream(HeaderIterator::new(message), 311923920),
                             ed.sign_stream_inner(
                                 HeaderIterator::new(message),
-                                Some(signer_hash),
+                                || Some(signer_hash),
                                 311923920,
                             ),
                         ),
@@ -793,6 +830,137 @@ pub(crate) mod test {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    // Chunks signed with a body hash give what the whole message gives, whatever body hash is passed.
+    #[test]
+    fn dkim_sign_chained_with_body_hash_matches_whole_message() {
+        const NOW: u64 = 311923920;
+        let header = "Received: from a.example by b.example\r\n";
+
+        for (message, cb, body_length) in [
+            "From: hello@stalw.art\r\nSubject: Test\r\n\r\nHere goes  the test \r\n\r\n",
+            "From: hello@stalw.art\r\n",
+            "\r\nHere goes  the test \r\n",
+            "not a header",
+        ]
+        .into_iter()
+        .flat_map(|message| {
+            [Canonicalization::Relaxed, Canonicalization::Simple]
+                .into_iter()
+                .flat_map(move |cb| [false, true].map(|body_length| (message, cb, body_length)))
+        }) {
+            let signer = |cb| {
+                DkimSigner::from_key(load_ed25519_key())
+                    .domain("stalw.art")
+                    .selector("ed")
+                    .headers(["Received", "From", "Subject"])
+                    .body_canonicalization(cb)
+                    .body_length(body_length)
+            };
+            let other_cb = match cb {
+                Canonicalization::Relaxed => Canonicalization::Simple,
+                Canonicalization::Simple => Canonicalization::Relaxed,
+            };
+            let ed = signer(cb);
+            let whole = [header, message].concat();
+            let (start, end) = message.split_at(message.len() - 1);
+            let plain = ed.sign_stream(HeaderIterator::new(whole.as_bytes()), NOW);
+            let plain = plain.unwrap();
+
+            for (body_hash, is_ignored_or_own) in [
+                (ed.compute_body_hash(message.as_bytes()), true),
+                (signer(other_cb).compute_body_hash(message.as_bytes()), true),
+                (ed.compute_body_hash(b"\r\nanother body\r\n"), false),
+            ] {
+                let what = format!("{message:?} {cb:?} l={body_length} {body_hash:?}");
+                let by_message = ed.sign_stream_inner(
+                    HeaderIterator::new(whole.as_bytes()),
+                    || Some(&body_hash),
+                    NOW,
+                );
+                let by_message = by_message.unwrap();
+                assert_eq!(by_message == plain, is_ignored_or_own, "{what}");
+
+                for (chunks, expected) in [
+                    (&[header, message][..], &by_message),
+                    (&["", header, "", message, ""], &by_message),
+                    (&[&header[..9], &header[9..], message], &plain),
+                    (&[header, start, end], &plain),
+                ] {
+                    let mut signature = ed
+                        .sign_chained_with_body_hash(
+                            chunks.iter().map(|c| c.as_bytes()),
+                            &body_hash,
+                        )
+                        .unwrap();
+                    signature.t = NOW;
+                    signature.b.clone_from(&expected.b);
+                    assert_eq!(&signature, expected, "{chunks:?} {what}");
+                }
+            }
+        }
+    }
+
+    // A message signed in one to five chunks verifies like the message in one piece.
+    #[tokio::test]
+    async fn dkim_sign_chained_in_any_chunks_verifies() {
+        let message = concat!(
+            "Received: from a.example by b.example\r\n",
+            "From: hello@example.com\r\n",
+            "Subject: Test\r\n",
+            " folded\r\n",
+            "\r\n",
+            "Here goes  the test \r\n",
+            "\r\n",
+            "with lines\r\n\r\n",
+        );
+        let resolver = MessageAuthenticator::new_system_conf().unwrap();
+        let caches = DummyCaches::new().with_txt(
+            "ed._domainkey.example.com.".to_string(),
+            DomainKey::parse(ED25519_PUBLIC_KEY.as_bytes()).unwrap(),
+            Instant::now() + Duration::new(3600, 0),
+        );
+        let [received, from, subject, folded, blank, body, end] = [
+            "Received", "From", "Subject", " folded", "\r\nHere", "Here", "with",
+        ]
+        .map(|part| message.find(part).unwrap());
+
+        for body_length in [false, true] {
+            let ed = DkimSigner::from_key(load_ed25519_key())
+                .domain("example.com")
+                .selector("ed")
+                .headers(["Received", "From", "Subject"])
+                .body_length(body_length);
+            for cuts in [
+                vec![],
+                vec![from],
+                vec![from, from],
+                vec![received, from, subject],
+                vec![from, subject, blank, body],
+                vec![from + 2, subject + 9],
+                vec![folded],
+                vec![folded, blank + 1, body],
+                vec![blank, body, body, end],
+                vec![from, end],
+                vec![from, message.len()],
+            ] {
+                let mut rest = message;
+                let mut chunks = Vec::with_capacity(cuts.len() + 1);
+                for cut in cuts.iter().rev() {
+                    let (head, chunk) = rest.split_at(*cut);
+                    chunks.push(chunk.as_bytes());
+                    rest = head;
+                }
+                chunks.push(rest.as_bytes());
+                chunks.reverse();
+
+                let signature = ed.sign_chained(chunks.iter().copied()).unwrap();
+                assert_eq!(signature.h, ["Subject", "From", "Received"], "{chunks:?}");
+                let strict = !body_length;
+                verify_with_opts(&resolver, &caches, signature, message, Ok(()), strict).await;
             }
         }
     }

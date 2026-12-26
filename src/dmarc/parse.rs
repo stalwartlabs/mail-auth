@@ -15,8 +15,11 @@ use crate::{
     utf8::into_string_lossy,
 };
 use encodify::hex::decode_pair;
-use memchr::memchr;
+use memchr::{memchr, memchr_iter};
 use std::slice::Iter;
+
+const MAILTO: &[u8] = b"mailto:";
+const MAX_RESERVED_URIS: usize = 16;
 
 impl TxtRecordParser for DmarcRecord {
     fn parse(bytes: &[u8]) -> crate::Result<Self> {
@@ -189,7 +192,18 @@ impl DMARCParser for Iter<'_, u8> {
         while !list.is_empty() {
             let (uri, rest) = split_value_at(list, memchr(b',', list));
             list = rest;
-            uris.extend(Uri::parse(uri));
+            let Some(uri) = Uri::parse(uri) else {
+                continue;
+            };
+            if uris.is_empty() {
+                let following = if rest.is_empty() {
+                    0
+                } else {
+                    memchr_iter(b',', rest).take(MAX_RESERVED_URIS).count() + 1
+                };
+                uris.reserve_exact(following + 1);
+            }
+            uris.push(uri);
         }
         uris
     }
@@ -197,9 +211,13 @@ impl DMARCParser for Iter<'_, u8> {
 
 impl ItemParser for Uri {
     fn parse(bytes: &[u8]) -> Option<Self> {
+        let bytes = bytes.trim_ascii();
+        let (mut found_uri, bytes) = match bytes.split_at_checked(MAILTO.len()) {
+            Some((scheme, address)) if scheme.eq_ignore_ascii_case(MAILTO) => (true, address),
+            _ => (false, bytes),
+        };
         let mut bytes = bytes.iter();
         let mut uri = Vec::with_capacity(bytes.len());
-        let mut found_uri = false;
         let mut found_at = false;
         let mut max_size: usize = 0;
 
@@ -327,6 +345,47 @@ mod test {
         dmarc::{Alignment, DmarcRecord, FailureOptions, Policy, Psd, Uri},
         parse::TxtRecordParser,
     };
+
+    // Report addresses take no more memory than their text and one list entry each.
+    #[test]
+    fn uris_have_exact_capacity() {
+        for (rua, expected) in [
+            ("mailto:a@x.org", &["a@x.org"][..]),
+            (
+                "mailto:reports@example.org, mailto:b@example.net",
+                &["reports@example.org", "b@example.net"],
+            ),
+            (
+                " MAILTO:Reports@Example.org ,mailto:b@x.org,mailto:c@x.org ",
+                &["reports@example.org", "b@x.org", "c@x.org"],
+            ),
+        ] {
+            let record = format!("v=DMARC1; p=none; rua={rua}; ruf={rua}");
+            let record = DmarcRecord::parse(record.as_bytes()).unwrap();
+            for uris in [&record.rua, &record.ruf] {
+                assert_eq!(uris.capacity(), expected.len(), "{rua:?}");
+                assert_eq!(uris.len(), expected.len(), "{rua:?}");
+                for (uri, expected) in uris.iter().zip(expected) {
+                    assert_eq!(uri.uri, *expected);
+                    assert_eq!(uri.uri.capacity(), expected.len(), "{rua:?}");
+                }
+            }
+        }
+
+        let many = "mailto:a@x.org,".repeat(100);
+        for (rua, len, capacity) in [
+            ("", 0, 0),
+            ("https://x.org/a,http:b", 0, 0),
+            ("https://x.org/a,mailto:b@x.org", 1, 1),
+            ("m,mailto:b@x.org,", 1, 1),
+            (many.as_str(), 100, 200),
+        ] {
+            let record = format!("v=DMARC1; p=none; rua={rua}");
+            let record = DmarcRecord::parse(record.as_bytes()).unwrap();
+            assert_eq!(record.rua.len(), len, "{rua:?}");
+            assert!(record.rua.capacity() <= capacity, "{rua:?}");
+        }
+    }
 
     #[test]
     fn parse_dmarc() {

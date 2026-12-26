@@ -6,10 +6,13 @@
 
 use super::HeaderStream;
 use memchr::{memchr, memchr2};
+use std::cell::OnceCell;
 
 pub(crate) struct ChainedHeaderIterator<'x, T: Iterator<Item = &'x [u8]>> {
     parts: T,
+    next: Option<&'x [u8]>,
     iter: HeaderIterator<'x>,
+    joined: &'x OnceCell<Vec<u8>>,
 }
 
 pub(crate) struct HeaderIterator<'x> {
@@ -175,22 +178,52 @@ impl<'x> Iterator for HeaderIterator<'x> {
 }
 
 impl<'x, T: Iterator<Item = &'x [u8]>> ChainedHeaderIterator<'x, T> {
-    pub fn new(mut parts: T) -> Self {
+    pub fn new(mut parts: T, joined: &'x OnceCell<Vec<u8>>) -> Self {
         ChainedHeaderIterator {
-            iter: HeaderIterator::new(parts.next().unwrap_or_default()),
+            iter: HeaderIterator::new(next_part(&mut parts).unwrap_or_default()),
+            next: next_part(&mut parts),
             parts,
+            joined,
         }
     }
+
+    #[cold]
+    fn join(&mut self, start_pos: usize, next: &'x [u8]) {
+        let rest = self.iter.message.get(start_pos..).unwrap_or_default();
+        let parts = &mut self.parts;
+        self.iter = HeaderIterator::new(self.joined.get_or_init(|| {
+            let mut joined = [rest, next].concat();
+            for part in parts {
+                joined.extend_from_slice(part);
+            }
+            joined
+        }));
+        self.next = None;
+    }
+}
+
+#[inline(always)]
+fn next_part<'x>(parts: &mut impl Iterator<Item = &'x [u8]>) -> Option<&'x [u8]> {
+    parts.find(|part| !part.is_empty())
 }
 
 impl<'x, T: Iterator<Item = &'x [u8]>> HeaderStream<'x> for ChainedHeaderIterator<'x, T> {
     fn next_header(&mut self) -> Option<(&'x [u8], &'x [u8])> {
-        if let Some(header) = self.iter.next_header() {
-            Some(header)
-        } else {
-            self.iter = HeaderIterator::new(self.parts.next()?);
-            self.iter.next_header()
+        while let Some(next) = self.next {
+            let start_pos = self.iter.start_pos;
+            let header = self.iter.next_header();
+            let is_consumed = self.iter.start_pos == self.iter.message.len();
+            let is_folded = matches!(next.first(), Some(b' ' | b'\t'));
+            if header.is_some() && !(is_consumed && is_folded) {
+                return header;
+            } else if is_consumed && !is_folded {
+                self.iter = HeaderIterator::new(next);
+                self.next = next_part(&mut self.parts);
+            } else {
+                self.join(start_pos, next);
+            }
         }
+        self.iter.next_header()
     }
 
     fn body(&mut self) -> &'x [u8] {

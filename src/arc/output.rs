@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0 OR MIT
  */
 
-use super::{ChainLink, ChainValidation};
+use super::{ChainLink, ChainValidation, MAX_ARC_SETS};
 use crate::DkimResult;
 
 /// The result of ARC chain validation (RFC 8617, Section 5.2).
@@ -49,11 +49,30 @@ impl<'x> ArcOutput<'x> {
         self
     }
 
-    /// Returns `true` when a new ARC set may be added: the chain is empty or
-    /// its newest `ARC-Seal` does not carry `cv=fail` (RFC 8617,
-    /// Section 5.1.2).
+    /// Returns `true` when a new ARC set may be added.
+    ///
+    /// This is the case when the message has no chain (the result is `None`
+    /// and [`chain`](Self::chain) is empty), or when the newest `ARC-Seal` of
+    /// the chain does not carry `cv=fail` (RFC 8617, Section 5.1) and there is
+    /// room for another set: a chain has at most 50, numbered 1 to 50
+    /// (Section 4.2.1).
+    ///
+    /// It is `false` when validation stopped before the chain could be read:
+    /// more than 50 sets, an ARC header that does not parse, or
+    /// `ARC-Message-Signature` headers without the same number of the other
+    /// two. The number of the next set is not known then, and a set with
+    /// `i=1` and `cv=none` would hide the failure. `ARC-Seal` or
+    /// `ARC-Authentication-Results` headers without any
+    /// `ARC-Message-Signature` are not detected: validation returns `None`
+    /// for them, and this method `true`.
     pub fn can_be_sealed(&self) -> bool {
-        self.set.is_empty() || self.set.last().unwrap().seal.header.cv != ChainValidation::Fail
+        self.set
+            .last()
+            .map_or(self.result == DkimResult::None, |set| {
+                set.seal.header.cv != ChainValidation::Fail
+                    && self.set.len() < MAX_ARC_SETS
+                    && (set.seal.header.i as usize) < MAX_ARC_SETS
+            })
     }
 }
 

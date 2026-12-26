@@ -34,3 +34,40 @@ tests:
     ip: a:b::1
     expect: fail
 
+---
+# The exp modifier of the including record is used, with <domain> restored
+# (RFC 7208, Sections 5.2 and 6.2).
+
+name: Explanation of a failed include
+records:
+  spf: leaf.expinc.org v=spf1 ip4:192.0.2.0/24 -all exp=why.%{d}
+  spf: pass.expinc.org v=spf1 include:leaf.expinc.org -all exp=why.%{d}
+  spf: topass.expinc.org v=spf1 redirect=pass.expinc.org exp=why.%{d}
+  spf: one.expinc.org v=spf1 -include:leaf.expinc.org +all exp=why.%{d}
+  spf: two.expinc.org v=spf1 -include:pass.expinc.org +all exp=why.%{d}
+  spf: three.expinc.org v=spf1 -include:topass.expinc.org +all exp=why.%{d}
+  spf: redirected.expinc.org v=spf1 redirect=two.expinc.org exp=why.%{d}
+  exp: why.leaf.expinc.org %{d} refuses mail from %{o}.
+  exp: why.pass.expinc.org %{d} refuses mail from %{o}.
+  exp: why.topass.expinc.org %{d} refuses mail from %{o}.
+  exp: why.one.expinc.org %{d} refuses mail from %{o}.
+  exp: why.two.expinc.org %{d} refuses mail from %{o}.
+  exp: why.three.expinc.org %{d} refuses mail from %{o}.
+  exp: why.redirected.expinc.org %{d} refuses mail from %{o}.
+tests:
+  - domain: one.expinc.org
+    sender: sender@one.expinc.org
+    ip: 192.0.2.1
+    expect: fail one.expinc.org refuses mail from one.expinc.org.
+  - domain: two.expinc.org
+    sender: sender@two.expinc.org
+    ip: 192.0.2.1
+    expect: fail two.expinc.org refuses mail from two.expinc.org.
+  - domain: three.expinc.org
+    sender: sender@three.expinc.org
+    ip: 192.0.2.1
+    expect: fail three.expinc.org refuses mail from three.expinc.org.
+  - domain: redirected.expinc.org
+    sender: sender@redirected.expinc.org
+    ip: 192.0.2.1
+    expect: fail two.expinc.org refuses mail from redirected.expinc.org.

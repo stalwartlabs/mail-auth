@@ -1,0 +1,94 @@
+
+# there may be cases where it is useful to limit the number of "terms" for
+# which DNS queries return either a positive answer (RCODE 0) with an answer
+# count of 0, or a "Name Error" (RCODE 3) answer.  These are sometimes
+# collectively referred to as "void lookups".  SPF implementations SHOULD
+# limit "void lookups" to two. [...] Exceeding the limit produces a
+# "permerror" result. (RFC 7208, Section 4.6.4)
+
+name: Void Lookups
+records:
+  spf: two-a.org v=spf1 a:n1.org a:n2.org ip4:192.0.2.1 -all
+  spf: three-a.org v=spf1 a:n1.org a:n2.org a:n3.org ip4:192.0.2.1 -all
+  spf: early.org v=spf1 a:n1.org a:n2.org ip4:192.0.2.1 a:n3.org -all
+  spf: last.org v=spf1 a:n1.org a:n2.org a:n3.org -all
+  spf: two-exists.org v=spf1 exists:n1.org exists:n2.org ip4:192.0.2.1 -all
+  spf: three-exists.org v=spf1 exists:n1.org exists:n2.org exists:n3.org ip4:192.0.2.1 -all
+  spf: mixed.org v=spf1 a:n1.org mx:n2.org exists:n3.org ip4:192.0.2.1 -all
+  spf: ptr.org v=spf1 a:n1.org mx:n2.org ptr:n3.org ip4:192.0.2.1 -all
+  spf: ptr-found.org v=spf1 a:n1.org mx:n2.org ptr:n3.org ip4:192.0.2.2 -all
+  spf: included.org v=spf1 a:n1.org -all
+  spf: outer.org v=spf1 include:included.org a:n2.org include:included.org ip4:192.0.2.1 -all
+  spf: target.org v=spf1 a:n3.org ip4:192.0.2.1 -all
+  spf: redirected.org v=spf1 a:n1.org a:n2.org redirect=target.org
+  spf: family.org v=spf1 a:v4.org a:v4.org a:v4.org a:v4.org ip4:192.0.2.1 ip6:2001:db8::1 -all
+  spf: exchanges.org v=spf1 mx:mx4.org a:n1.org ip6:2001:db8::1 -all
+  spf: three-mx.org v=spf1 mx:mx4.org mx:mx4.org mx:mx4.org ip4:192.0.2.1 ip6:2001:db8::1 -all
+  a: v4.org 10.0.0.12
+  mx: mx4.org 10.0.0.12,10.0.0.13,10.0.0.14
+  ptr: 192.0.2.2 host.org
+tests:
+  - domain: two-a.org
+    sender: sender@two-a.org
+    ip: 192.0.2.1
+    expect: pass
+  - domain: three-a.org
+    sender: sender@three-a.org
+    ip: 192.0.2.1
+    expect: permerror
+  - domain: early.org
+    sender: sender@early.org
+    ip: 192.0.2.1
+    expect: pass
+  - domain: last.org
+    sender: sender@last.org
+    ip: 192.0.2.1
+    expect: permerror
+  - domain: two-exists.org
+    sender: sender@two-exists.org
+    ip: 192.0.2.1
+    expect: pass
+  - domain: three-exists.org
+    sender: sender@three-exists.org
+    ip: 192.0.2.1
+    expect: permerror
+  - domain: mixed.org
+    sender: sender@mixed.org
+    ip: 192.0.2.1
+    expect: permerror
+  - domain: ptr.org
+    sender: sender@ptr.org
+    ip: 192.0.2.1
+    expect: permerror
+  - domain: ptr-found.org
+    sender: sender@ptr-found.org
+    ip: 192.0.2.2
+    expect: pass
+  - domain: outer.org
+    sender: sender@outer.org
+    ip: 192.0.2.1
+    expect: permerror
+  - domain: redirected.org
+    sender: sender@redirected.org
+    ip: 192.0.2.1
+    expect: permerror
+  - domain: family.org
+    sender: sender@family.org
+    ip: 192.0.2.1
+    expect: pass
+  - domain: family.org
+    sender: sender@family.org
+    ip: 2001:db8::1
+    expect: permerror
+  - domain: exchanges.org
+    sender: sender@exchanges.org
+    ip: 2001:db8::1
+    expect: pass
+  - domain: three-mx.org
+    sender: sender@three-mx.org
+    ip: 192.0.2.1
+    expect: pass
+  - domain: three-mx.org
+    sender: sender@three-mx.org
+    ip: 2001:db8::1
+    expect: permerror

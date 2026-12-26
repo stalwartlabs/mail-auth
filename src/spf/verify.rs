@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0 OR MIT
  */
 
-use super::{Macro, Mechanism, Qualifier, SpfIdentity, SpfRecord, Variables};
+use super::{Macro, Mechanism, Qualifier, SpfIdentity, SpfRecord, macros::CheckValues};
 use crate::DnsError;
 use crate::Instant;
 use crate::dns::{DnsCache, Negative};
@@ -13,7 +13,11 @@ use crate::{
     dns::cache::NoCache,
 };
 use std::borrow::Cow;
+use std::future::poll_fn;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::pin::{Pin, pin};
+use std::sync::OnceLock;
+use std::time::Duration;
 
 /// Input of an SPF check: the client IP, the identity to check and the
 /// values used for macro expansion.
@@ -124,8 +128,12 @@ impl MessageAuthenticator {
     /// - TXT for the `exp=` explanation, only on a `fail` result.
     ///
     /// The number of DNS-querying mechanisms and modifiers is limited to 10
-    /// and the whole evaluation to 20 seconds; an `mx` mechanism may resolve
-    /// at most 10 exchanges. Exceeding a limit yields `permerror`.
+    /// and the whole evaluation to 20 seconds, counted from the first lookup
+    /// that has to wait for an answer; an `mx` mechanism may resolve at most
+    /// 10 exchanges. At most two mechanisms may find no DNS record at
+    /// all ("void lookups"): an `a`, `mx` or `ptr` without records of the
+    /// client's IP family, or an `exists` that does not match. Exceeding a
+    /// limit yields `permerror`, or `temperror` for the 20 seconds.
     ///
     /// The returned [`SpfOutput`] holds one of:
     ///
@@ -134,7 +142,8 @@ impl MessageAuthenticator {
     /// - [`SpfResult::Pass`], [`SpfResult::Fail`], [`SpfResult::SoftFail`] or
     ///   [`SpfResult::Neutral`]: the qualifier of the first matching
     ///   directive, or `neutral` when none matches.
-    /// - [`SpfResult::TempError`]: a DNS lookup failed transiently.
+    /// - [`SpfResult::TempError`]: a DNS lookup failed transiently, or the
+    ///   evaluation took longer than 20 seconds.
     /// - [`SpfResult::PermError`]: a record could not be parsed, an
     ///   `include:` or `redirect=` target has no record, or a limit was
     ///   exceeded.
@@ -157,8 +166,6 @@ impl MessageAuthenticator {
     /// println!("spf={} domain={}", output.result(), output.domain());
     /// # }
     /// ```
-    #[allow(clippy::while_let_on_iterator)]
-    #[allow(clippy::iter_skip_zero)]
     pub async fn check_host<'x, C>(
         &self,
         params: impl Into<Parameters<'x, SpfParameters<'x>, C>>,
@@ -166,14 +173,27 @@ impl MessageAuthenticator {
     where
         C: DnsCache + 'x,
     {
+        let waiting_since = OnceLock::new();
         let params = params.into();
+        let evaluation = pin!(self.evaluate_host(&params, &waiting_since));
+        record_first_wait(evaluation, &waiting_since).await
+    }
+
+    #[allow(clippy::while_let_on_iterator)]
+    #[allow(clippy::iter_skip_zero)]
+    async fn evaluate_host<'x, C>(
+        &self,
+        params: &Parameters<'x, SpfParameters<'x>, C>,
+        waiting_since: &OnceLock<Instant>,
+    ) -> SpfOutput
+    where
+        C: DnsCache + 'x,
+    {
         let domain = params.input.domain;
         let ip = match params.input.ip {
             IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4),
             ip => ip,
         };
-        let helo_domain = params.input.helo_domain;
-        let host_domain = params.input.host_domain;
         let (sender, identity) = match &params.input.sender {
             Sender::Helo => ("", SpfIdentity::Helo),
             Sender::MailFrom(sender) | Sender::Full(sender) => (*sender, SpfIdentity::MailFrom),
@@ -183,22 +203,19 @@ impl MessageAuthenticator {
         if !is_valid_domain(domain) {
             return output.with_result(SpfResult::None);
         }
-        let postmaster;
-        let sender = if sender.is_empty() {
-            postmaster = postmaster_at(domain);
-            postmaster.as_str()
-        } else {
-            sender
+        let values = CheckValues {
+            ip,
+            sender,
+            checked_domain: domain,
+            helo_domain: params.input.helo_domain,
+            host_domain: params.input.host_domain,
+            validated_domain: UNKNOWN,
+            domain,
         };
-        let mut vars = Variables::new();
-        let mut has_p_var = false;
-        vars.set_ip(&ip);
-        vars.set_sender(sender.as_bytes());
-        vars.set_domain(domain.as_bytes());
-        vars.set_host_domain(host_domain.as_bytes());
-        vars.set_helo_domain(helo_domain.as_bytes());
+        let mut validated_domain = Cow::Borrowed(UNKNOWN);
+        let mut validated_for: Option<String> = None;
 
-        let mut lookup_limit = LookupLimit::new();
+        let mut lookup_limit = LookupLimit::new(waiting_since);
         let mut spf_record = match self
             .txt_lookup::<SpfRecord>(domain, params.txt_cache())
             .await
@@ -213,18 +230,17 @@ impl MessageAuthenticator {
         let mut result = None;
         let mut directives = spf_record.directives.iter().enumerate().skip(0);
 
-        loop {
+        let result = 'evaluate: loop {
             while let Some((pos, directive)) = directives.next() {
-                if !has_p_var && directive.mechanism.needs_ptr() {
-                    if !lookup_limit.can_lookup() {
-                        return output
-                            .with_result(SpfResult::PermError)
-                            .with_report(&spf_record);
+                if directive.mechanism.needs_ptr() && validated_for.as_deref() != Some(&*domain) {
+                    if let Err(result) = lookup_limit.count_lookup() {
+                        break 'evaluate Some(result);
                     }
-                    vars.set_validated_domain(self.validated_domain(&params, ip, &domain).await);
-                    has_p_var = true;
+                    validated_domain = self.validated_domain(params, ip, &domain).await;
+                    validated_for = Some(domain.to_string());
                 }
 
+                let mut is_void = false;
                 let matches = match &directive.mechanism {
                     Mechanism::All => true,
                     Mechanism::Ip4 { addr, mask } => ip.matches_ipv4_mask(addr, *mask),
@@ -234,14 +250,14 @@ impl MessageAuthenticator {
                         ip4_mask,
                         ip6_mask,
                     } => {
-                        if !lookup_limit.can_lookup() {
-                            return output
-                                .with_result(SpfResult::PermError)
-                                .with_report(&spf_record);
+                        if let Err(result) = lookup_limit.count_lookup() {
+                            break 'evaluate Some(result);
                         }
                         match self
                             .ip_matches(
-                                macro_string.eval(&vars, &domain, true).as_ref(),
+                                macro_string
+                                    .expand(values.at(&domain, &validated_domain), &domain, true)
+                                    .as_ref(),
                                 ip,
                                 *ip4_mask,
                                 *ip6_mask,
@@ -250,12 +266,13 @@ impl MessageAuthenticator {
                             )
                             .await
                         {
-                            Ok(true) => true,
-                            Ok(false) | Err(Error::Dns(DnsError::RecordNotFound(_))) => false,
+                            Ok(matches) => matches,
+                            Err(Error::Dns(DnsError::RecordNotFound(_))) => {
+                                is_void = true;
+                                false
+                            }
                             Err(_) => {
-                                return output
-                                    .with_result(SpfResult::TempError)
-                                    .with_report(&spf_record);
+                                break 'evaluate Some(SpfResult::TempError);
                             }
                         }
                     }
@@ -264,15 +281,21 @@ impl MessageAuthenticator {
                         ip4_mask,
                         ip6_mask,
                     } => {
-                        if !lookup_limit.can_lookup() {
-                            return output
-                                .with_result(SpfResult::PermError)
-                                .with_report(&spf_record);
+                        if let Err(result) = lookup_limit.count_lookup() {
+                            break 'evaluate Some(result);
                         }
 
                         let mut matches = false;
+                        is_void = true;
                         match self
-                            .mx_lookup(&*macro_string.eval(&vars, &domain, true), params.mx_cache())
+                            .mx_lookup(
+                                &*macro_string.expand(
+                                    values.at(&domain, &validated_domain),
+                                    &domain,
+                                    true,
+                                ),
+                                params.mx_cache(),
+                            )
                             .await
                         {
                             Ok(records) => {
@@ -283,9 +306,7 @@ impl MessageAuthenticator {
                                     .enumerate()
                                 {
                                     if mx_num > 9 {
-                                        return output
-                                            .with_result(SpfResult::PermError)
-                                            .with_report(&spf_record);
+                                        break 'evaluate Some(SpfResult::PermError);
                                     }
 
                                     match self
@@ -300,50 +321,48 @@ impl MessageAuthenticator {
                                         .await
                                     {
                                         Ok(true) => {
+                                            is_void = false;
                                             matches = true;
                                             break;
                                         }
-                                        Ok(false)
-                                        | Err(Error::Dns(DnsError::RecordNotFound(_))) => (),
+                                        Ok(false) => is_void = false,
+                                        Err(Error::Dns(DnsError::RecordNotFound(_))) => (),
                                         Err(_) => {
-                                            return output
-                                                .with_result(SpfResult::TempError)
-                                                .with_report(&spf_record);
+                                            break 'evaluate Some(SpfResult::TempError);
                                         }
                                     }
                                 }
                             }
                             Err(Error::Dns(DnsError::RecordNotFound(_))) => (),
                             Err(_) => {
-                                return output
-                                    .with_result(SpfResult::TempError)
-                                    .with_report(&spf_record);
+                                break 'evaluate Some(SpfResult::TempError);
                             }
                         }
                         matches
                     }
                     Mechanism::Include { macro_string } => {
-                        if !lookup_limit.can_lookup() {
-                            return output
-                                .with_result(SpfResult::PermError)
-                                .with_report(&spf_record);
+                        if let Err(result) = lookup_limit.count_lookup() {
+                            break 'evaluate Some(result);
                         }
 
-                        let target_name = macro_string.eval(&vars, &domain, true);
+                        let target_name = macro_string.expand(
+                            values.at(&domain, &validated_domain),
+                            &domain,
+                            true,
+                        );
                         let included = self
                             .txt_lookup::<SpfRecord>(&*target_name, params.txt_cache())
                             .await;
                         match included {
                             Ok(included_spf) => {
-                                let new_domain = target_name.into_owned();
+                                let new_domain = Cow::Owned(target_name.into_owned());
                                 include_stack.push((
                                     std::mem::replace(&mut spf_record, included_spf),
                                     pos,
                                     domain,
                                 ));
                                 directives = spf_record.directives.iter().enumerate().skip(0);
-                                vars.set_domain(new_domain.as_bytes().to_vec());
-                                domain = Cow::Owned(new_domain);
+                                domain = new_domain;
                                 continue;
                             }
                             Err(
@@ -351,32 +370,32 @@ impl MessageAuthenticator {
                                 | Error::Dns(DnsError::InvalidRecordType)
                                 | Error::Parse,
                             ) => {
-                                return output
-                                    .with_result(SpfResult::PermError)
-                                    .with_report(&spf_record);
+                                break 'evaluate Some(SpfResult::PermError);
                             }
                             Err(_) => {
-                                return output
-                                    .with_result(SpfResult::TempError)
-                                    .with_report(&spf_record);
+                                break 'evaluate Some(SpfResult::TempError);
                             }
                         }
                     }
                     Mechanism::Ptr { macro_string } => {
-                        if !lookup_limit.can_lookup() {
-                            return output
-                                .with_result(SpfResult::PermError)
-                                .with_report(&spf_record);
+                        if let Err(result) = lookup_limit.count_lookup() {
+                            break 'evaluate Some(result);
                         }
 
-                        let target_name = macro_string.eval(&vars, &domain, true);
+                        let target_name = macro_string.expand(
+                            values.at(&domain, &validated_domain),
+                            &domain,
+                            true,
+                        );
                         let target_addr = to_lowercase(target_name.as_ref());
                         let target_addr = target_addr
                             .strip_suffix('.')
                             .unwrap_or(target_addr.as_ref());
                         let mut matches = false;
 
-                        if let Ok(records) = self.ptr_lookup(ip, params.ptr_cache()).await {
+                        let records = self.ptr_lookup(ip, params.ptr_cache()).await;
+                        is_void = matches!(records, Err(Error::Dns(DnsError::RecordNotFound(_))));
+                        if let Ok(records) = records {
                             for record in records.records.iter().take(MAX_PTR_NAMES) {
                                 if let Ok(true) = self
                                     .ip_matches(
@@ -404,29 +423,33 @@ impl MessageAuthenticator {
                         matches
                     }
                     Mechanism::Exists { macro_string } => {
-                        if !lookup_limit.can_lookup() {
-                            return output
-                                .with_result(SpfResult::PermError)
-                                .with_report(&spf_record);
+                        if let Err(result) = lookup_limit.count_lookup() {
+                            break 'evaluate Some(result);
                         }
 
-                        if let Ok(result) = self
+                        if let Ok(exists) = self
                             .exists(
-                                &*macro_string.eval(&vars, &domain, true),
+                                &*macro_string.expand(
+                                    values.at(&domain, &validated_domain),
+                                    &domain,
+                                    true,
+                                ),
                                 params.ipv4_cache(),
                                 params.ipv6_cache(),
                             )
                             .await
                         {
-                            result
+                            is_void = !exists;
+                            exists
                         } else {
-                            return output
-                                .with_result(SpfResult::TempError)
-                                .with_report(&spf_record);
+                            break 'evaluate Some(SpfResult::TempError);
                         }
                     }
                 };
 
+                if is_void && !lookup_limit.can_be_void() {
+                    break 'evaluate Some(SpfResult::PermError);
+                }
                 if matches {
                     result = Some((&directive.qualifier).into());
                     break;
@@ -434,32 +457,28 @@ impl MessageAuthenticator {
             }
 
             if let (Some(macro_string), None) = (&spf_record.redirect, &result) {
-                if !lookup_limit.can_lookup() {
-                    return output
-                        .with_result(SpfResult::PermError)
-                        .with_report(&spf_record);
+                if let Err(result) = lookup_limit.count_lookup() {
+                    break 'evaluate Some(result);
                 }
-                if !has_p_var && macro_string.needs_ptr() {
-                    if !lookup_limit.can_lookup() {
-                        return output
-                            .with_result(SpfResult::PermError)
-                            .with_report(&spf_record);
+                if macro_string.needs_ptr() && validated_for.as_deref() != Some(&*domain) {
+                    if let Err(result) = lookup_limit.count_lookup() {
+                        break 'evaluate Some(result);
                     }
-                    vars.set_validated_domain(self.validated_domain(&params, ip, &domain).await);
-                    has_p_var = true;
+                    validated_domain = self.validated_domain(params, ip, &domain).await;
+                    validated_for = Some(domain.to_string());
                 }
 
-                let target_name = macro_string.eval(&vars, &domain, true);
+                let target_name =
+                    macro_string.expand(values.at(&domain, &validated_domain), &domain, true);
                 let redirect = self
                     .txt_lookup::<SpfRecord>(&*target_name, params.txt_cache())
                     .await;
                 match redirect {
                     Ok(redirect_spf) => {
-                        let new_domain = target_name.into_owned();
+                        let new_domain = Cow::Owned(target_name.into_owned());
                         spf_record = redirect_spf;
                         directives = spf_record.directives.iter().enumerate().skip(0);
-                        vars.set_domain(new_domain.as_bytes().to_vec());
-                        domain = Cow::Owned(new_domain);
+                        domain = new_domain;
                         continue;
                     }
                     Err(
@@ -467,61 +486,66 @@ impl MessageAuthenticator {
                         | Error::Dns(DnsError::InvalidRecordType)
                         | Error::Parse,
                     ) => {
-                        return output
-                            .with_result(SpfResult::PermError)
-                            .with_report(&spf_record);
+                        break 'evaluate Some(SpfResult::PermError);
                     }
                     Err(_) => {
-                        return output
-                            .with_result(SpfResult::TempError)
-                            .with_report(&spf_record);
+                        break 'evaluate Some(SpfResult::TempError);
                     }
                 }
             }
 
-            if let Some((prev_record, prev_pos, prev_domain)) = include_stack.pop() {
+            while let Some((prev_record, prev_pos, prev_domain)) = include_stack.pop() {
                 spf_record = prev_record;
                 directives = spf_record.directives.iter().enumerate().skip(prev_pos);
                 let qualifier = directives.next().map(|(_, directive)| &directive.qualifier);
+                domain = prev_domain;
 
                 if matches!(result, Some(SpfResult::Pass)) {
                     if let Some(qualifier) = qualifier {
                         result = Some(qualifier.into());
                     }
-                    break;
                 } else {
-                    vars.set_domain(prev_domain.as_bytes().to_vec());
-                    domain = prev_domain;
                     result = None;
+                    continue 'evaluate;
                 }
-            } else {
-                break;
             }
-        }
+            break result;
+        };
 
         if let (Some(macro_string), Some(SpfResult::Fail)) = (&spf_record.exp, &result) {
-            if !has_p_var && macro_string.needs_ptr() {
-                vars.set_validated_domain(self.validated_domain(&params, ip, &domain).await);
-                has_p_var = true;
+            let mut is_validated = validated_for.as_deref() == Some(&*domain);
+            if !is_validated && macro_string.needs_ptr() {
+                validated_domain = self.validated_domain(params, ip, &domain).await;
+                is_validated = true;
             }
             let Ok(macro_string) = self
-                .txt_lookup::<Macro>(macro_string.eval(&vars, &domain, true), params.txt_cache())
+                .txt_lookup::<Macro>(
+                    macro_string.expand(values.at(&domain, &validated_domain), &domain, true),
+                    params.txt_cache(),
+                )
                 .await
             else {
                 return output.with_result(SpfResult::Fail).with_report(&spf_record);
             };
-            if !has_p_var && macro_string.needs_ptr() {
-                vars.set_validated_domain(self.validated_domain(&params, ip, &domain).await);
+            if !is_validated && macro_string.needs_ptr() {
+                validated_domain = self.validated_domain(params, ip, &domain).await;
             }
             return output
                 .with_result(SpfResult::Fail)
-                .with_explanation(macro_string.eval(&vars, &domain, false).into_owned())
+                .with_explanation(
+                    macro_string
+                        .expand(values.at(&domain, &validated_domain), &domain, false)
+                        .into_owned(),
+                )
                 .with_report(&spf_record);
         }
 
+        let checked_record = include_stack
+            .first()
+            .map_or(&spf_record, |(checked_record, _, _)| checked_record);
         output
             .with_result(result.unwrap_or(SpfResult::Neutral))
-            .with_report(&spf_record)
+            .with_report(checked_record)
     }
 
     async fn validated_domain<'x, C: DnsCache>(
@@ -632,14 +656,6 @@ fn is_valid_domain(domain: &str) -> bool {
 
 fn is_valid_label(label: &str) -> bool {
     !label.is_empty() && label.chars().count() <= MAX_LABEL_LEN
-}
-
-fn postmaster_at(domain: &str) -> String {
-    const POSTMASTER: &str = "postmaster@";
-    let mut sender = String::with_capacity(POSTMASTER.len() + domain.len());
-    sender.push_str(POSTMASTER);
-    sender.push_str(domain);
-    sender
 }
 
 fn to_lowercase(value: &str) -> Cow<'_, str> {
@@ -837,31 +853,60 @@ impl From<Error> for SpfResult {
 }
 
 const MAX_PTR_NAMES: usize = 10;
-const MAX_DOMAIN_LEN: usize = 255;
+const MAX_LOOKUPS: u32 = 10;
+const MAX_VOID_LOOKUPS: u32 = 2;
+const MAX_TIME: Duration = Duration::from_secs(20);
+pub(super) const MAX_DOMAIN_LEN: usize = 255;
 const MAX_LABEL_LEN: usize = 63;
 const UNKNOWN: &[u8] = b"unknown";
 
-struct LookupLimit {
-    num_lookups: u32,
-    timer: Instant,
+fn record_first_wait<F: Future>(
+    mut evaluation: Pin<&mut F>,
+    waiting_since: &OnceLock<Instant>,
+) -> impl Future<Output = F::Output> {
+    poll_fn(move |cx| {
+        let poll = evaluation.as_mut().poll(cx);
+        if poll.is_pending() {
+            waiting_since.get_or_init(Instant::now);
+        }
+        poll
+    })
 }
 
-impl LookupLimit {
-    pub fn new() -> Self {
+struct LookupLimit<'x> {
+    num_lookups: u32,
+    num_void_lookups: u32,
+    waiting_since: &'x OnceLock<Instant>,
+}
+
+impl<'x> LookupLimit<'x> {
+    pub fn new(waiting_since: &'x OnceLock<Instant>) -> Self {
         LookupLimit {
             num_lookups: 1,
-            timer: Instant::now(),
+            num_void_lookups: 0,
+            waiting_since,
         }
     }
 
     #[inline(always)]
-    fn can_lookup(&mut self) -> bool {
-        if self.num_lookups <= 10 && self.timer.elapsed().as_secs() < 20 {
-            self.num_lookups += 1;
-            true
+    fn count_lookup(&mut self) -> Result<(), SpfResult> {
+        if self.num_lookups > MAX_LOOKUPS {
+            Err(SpfResult::PermError)
+        } else if self
+            .waiting_since
+            .get()
+            .is_some_and(|since| since.elapsed() >= MAX_TIME)
+        {
+            Err(SpfResult::TempError)
         } else {
-            false
+            self.num_lookups += 1;
+            Ok(())
         }
+    }
+
+    fn can_be_void(&mut self) -> bool {
+        self.num_void_lookups += 1;
+        self.num_void_lookups <= MAX_VOID_LOOKUPS
     }
 }
 
@@ -873,6 +918,8 @@ mod test {
         fs,
         net::{IpAddr, Ipv4Addr, Ipv6Addr},
         path::PathBuf,
+        pin::pin,
+        sync::OnceLock,
         time::{Duration, Instant},
     };
 
@@ -883,7 +930,72 @@ mod test {
         spf::{Macro, SpfRecord},
     };
 
-    use super::{SpfParameters, is_valid_domain};
+    use super::{
+        LookupLimit, MAX_LOOKUPS, MAX_TIME, SpfParameters, is_valid_domain, record_first_wait,
+    };
+
+    // Too many lookups are a permerror and too much time is a temperror (RFC 7208 4.6.4).
+    #[test]
+    fn spf_lookup_limits() {
+        let waiting_since = OnceLock::new();
+        let mut limit = LookupLimit::new(&waiting_since);
+        for _ in 0..MAX_LOOKUPS {
+            assert_eq!(limit.count_lookup(), Ok(()));
+        }
+        assert_eq!(limit.count_lookup(), Err(SpfResult::PermError));
+
+        let mut limit = LookupLimit::new(&waiting_since);
+        assert_eq!(limit.count_lookup(), Ok(()));
+        waiting_since
+            .set(Instant::now().checked_sub(MAX_TIME).unwrap())
+            .unwrap();
+        assert_eq!(limit.count_lookup(), Err(SpfResult::TempError));
+    }
+
+    // The time starts when the evaluation waits for the first time, and is not started again.
+    #[tokio::test]
+    async fn spf_time_limit() {
+        let waiting_since = OnceLock::new();
+        record_first_wait(pin!(async {}), &waiting_since).await;
+        assert_eq!(waiting_since.get(), None);
+
+        record_first_wait(
+            pin!(async {
+                tokio::task::yield_now().await;
+                let first = waiting_since.get().copied();
+                assert!(first.is_some());
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                assert_eq!(waiting_since.get().copied(), first);
+            }),
+            &waiting_since,
+        )
+        .await;
+
+        let resolver = MessageAuthenticator::new_system_conf().unwrap();
+        let caches = DummyCaches::new();
+        caches.txt_add(
+            "slow.org".to_string(),
+            SpfRecord::parse(b"v=spf1 a -all"),
+            Instant::now() + Duration::from_secs(30),
+        );
+        let expired = OnceLock::from(Instant::now().checked_sub(MAX_TIME).unwrap());
+        for (waiting_since, result) in [
+            (&waiting_since, SpfResult::Fail),
+            (&expired, SpfResult::TempError),
+        ] {
+            let output = resolver
+                .evaluate_host(
+                    &caches.parameters(SpfParameters::helo(
+                        "192.0.2.1".parse().unwrap(),
+                        "slow.org",
+                        "localdomain.org",
+                    )),
+                    waiting_since,
+                )
+                .await;
+            assert_eq!(output.result(), result);
+        }
+    }
 
     // Malformed or non multi-label domains return none before any lookup (RFC 7208 4.3).
     #[test]
@@ -916,6 +1028,57 @@ mod test {
         }
         assert!(is_valid_domain(&format!("{}.com", "a".repeat(63))));
         assert!(!is_valid_domain(&format!("{}.com", "a".repeat(64))));
+    }
+
+    // The ra= of an included record is ignored, also when its evaluation ends in an error (RFC 6652 3).
+    #[tokio::test]
+    async fn spf_report_address() {
+        let resolver = MessageAuthenticator::new_system_conf().unwrap();
+        let valid_until = Instant::now() + Duration::from_secs(30);
+        let caches = DummyCaches::new();
+        for (name, record) in [
+            ("loop.org", "v=spf1 include:loop.org ra=inner"),
+            ("missing.org", "v=spf1 include:none.org ra=inner"),
+            ("temp.org", "v=spf1 a:_dns_error.org ra=inner"),
+            ("fail.org", "v=spf1 -all ra=inner"),
+            ("toloop.org", "v=spf1 redirect=loop.org ra=inner"),
+            ("a1.org", "v=spf1 include:loop.org -all ra=outer"),
+            ("a2.org", "v=spf1 include:missing.org -all ra=outer"),
+            ("a3.org", "v=spf1 include:temp.org -all ra=outer"),
+            ("a4.org", "v=spf1 include:toloop.org -all ra=outer"),
+            ("a5.org", "v=spf1 include:fail.org -all ra=outer"),
+            ("a6.org", "v=spf1 include:missing.org -all"),
+            ("a7.org", "v=spf1 include:missing.org -all ra=outer rr=f"),
+            ("a8.org", "v=spf1 include:none.org -all ra=outer"),
+            ("a9.org", "v=spf1 redirect=missing.org ra=outer"),
+        ] {
+            caches.txt_add(
+                name.to_string(),
+                SpfRecord::parse(record.as_bytes()),
+                valid_until,
+            );
+        }
+        for (domain, result, report) in [
+            ("a1.org", SpfResult::PermError, Some("outer@a1.org")),
+            ("a2.org", SpfResult::PermError, Some("outer@a2.org")),
+            ("a3.org", SpfResult::TempError, Some("outer@a3.org")),
+            ("a4.org", SpfResult::PermError, Some("outer@a4.org")),
+            ("a5.org", SpfResult::Fail, Some("outer@a5.org")),
+            ("a6.org", SpfResult::PermError, None),
+            ("a7.org", SpfResult::PermError, None),
+            ("a8.org", SpfResult::PermError, Some("outer@a8.org")),
+            ("a9.org", SpfResult::PermError, Some("inner@a9.org")),
+        ] {
+            let output = resolver
+                .check_host(caches.parameters(SpfParameters::helo(
+                    "192.0.2.1".parse().unwrap(),
+                    domain,
+                    "localdomain.org",
+                )))
+                .await;
+            assert_eq!(output.result(), result, "{domain}");
+            assert_eq!(output.report_address(), report, "{domain}");
+        }
     }
 
     #[tokio::test]

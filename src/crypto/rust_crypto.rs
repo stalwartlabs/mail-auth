@@ -8,8 +8,8 @@
 //! `ml-dsa`, `sha1` and `sha2` crates, used when `aws-lc-rs` is not enabled.
 
 use super::{
-    Algorithm, CryptoError, ED25519_PUBLIC_KEY_LEN, HashContext, HashImpl, HashOutput,
-    MLDSA44_MESSAGE_CAPACITY, Sha1, Sha256, Sha512, SigningKey, VerifyingKey,
+    Algorithm, CryptoError, ED25519_PUBLIC_KEY_LEN, HashContext, HashImpl, HashOutput, HeaderInput,
+    MLDSA44_MESSAGE_CAPACITY, Sha1, Sha256, Sha512, SigningKey, VerifyingKey, buffered_digest,
     mldsa::{self, CONTEXT, SIGNATURE_LEN, Seed, library_error},
     rsa_private_key_heap_size,
 };
@@ -248,28 +248,22 @@ impl RsaPublicKey {
         }))
     }
 
-    fn verify_digest(&self, data: &[u8], signature: &[u8], algorithm: Algorithm) -> Result<()> {
-        match algorithm {
-            Algorithm::RsaSha256 => self
-                .inner
-                .verify(
-                    pkcs1v15_sha256(),
-                    sha2::Sha256::digest(data).as_slice(),
-                    signature,
-                )
-                .map_err(|_| Error::Crypto(CryptoError::FailedVerification)),
-            Algorithm::RsaSha1 => self
-                .inner
-                .verify(
-                    pkcs1v15_sha1(),
-                    sha1::Sha1::digest(data).as_slice(),
-                    signature,
-                )
-                .map_err(|_| Error::Crypto(CryptoError::FailedVerification)),
+    fn verify_input(
+        &self,
+        input: impl Writable,
+        signature: &[u8],
+        algorithm: Algorithm,
+    ) -> Result<()> {
+        let (padding, hash) = match algorithm {
+            Algorithm::RsaSha256 => (pkcs1v15_sha256(), Sha256::digest(input)),
+            Algorithm::RsaSha1 => (pkcs1v15_sha1(), Sha1::digest(input)),
             Algorithm::Ed25519Sha256 | Algorithm::MlDsa44 => {
-                Err(Error::Crypto(CryptoError::IncompatibleAlgorithms))
+                return Err(Error::Crypto(CryptoError::IncompatibleAlgorithms));
             }
-        }
+        };
+        self.inner
+            .verify(padding, hash.as_ref(), signature)
+            .map_err(|_| Error::Crypto(CryptoError::FailedVerification))
     }
 }
 
@@ -281,13 +275,15 @@ impl VerifyingKey for RsaPublicKey {
         canonicalization: Canonicalization,
         algorithm: Algorithm,
     ) -> Result<()> {
-        let mut data = Vec::with_capacity(256);
-        canonicalization.canonicalize_headers(headers, &mut data);
-        self.verify_digest(&data, signature, algorithm)
+        let input = HeaderInput {
+            headers,
+            canonicalization,
+        };
+        self.verify_input(input, signature, algorithm)
     }
 
     fn verify_bytes(&self, input: &[u8], signature: &[u8], algorithm: Algorithm) -> Result<()> {
-        self.verify_digest(input, signature, algorithm)
+        self.verify_input(input, signature, algorithm)
     }
 
     fn public_key_bits(&self) -> usize {
@@ -295,7 +291,11 @@ impl VerifyingKey for RsaPublicKey {
     }
 
     fn heap_size(&self) -> usize {
-        (self.inner.n().bit_width().div_ceil(8) + self.inner.e().bit_width().div_ceil(8)) as usize
+        const BASE: usize = 80;
+        const MODULUS_COPIES: usize = 4;
+        let modulus_len = self.inner.n().bit_width().div_ceil(8) as usize;
+        let exponent_len = self.inner.e().bit_width().div_ceil(8) as usize;
+        BASE + MODULUS_COPIES * modulus_len + exponent_len
     }
 }
 
@@ -316,13 +316,13 @@ impl Ed25519PublicKey {
         }))
     }
 
-    fn verify_digest(&self, data: &[u8], signature: &[u8]) -> Result<()> {
+    fn verify_input(&self, input: impl Writable, signature: &[u8]) -> Result<()> {
         let signature = ed25519_dalek::Signature::from_bytes(signature.try_into().map_err(
             |err: TryFromSliceError| Error::Crypto(CryptoError::Library(err.to_string())),
         )?);
 
         self.inner
-            .verify_strict(sha2::Sha256::digest(data).as_slice(), &signature)
+            .verify_strict(Sha256::digest(input).as_ref(), &signature)
             .map_err(|_| Error::Crypto(CryptoError::FailedVerification))
     }
 }
@@ -339,9 +339,11 @@ impl VerifyingKey for Ed25519PublicKey {
             return Err(Error::Crypto(CryptoError::IncompatibleAlgorithms));
         }
 
-        let mut data = Vec::with_capacity(256);
-        canonicalization.canonicalize_headers(headers, &mut data);
-        self.verify_digest(&data, signature)
+        let input = HeaderInput {
+            headers,
+            canonicalization,
+        };
+        self.verify_input(input, signature)
     }
 
     fn verify_bytes(&self, input: &[u8], signature: &[u8], algorithm: Algorithm) -> Result<()> {
@@ -349,7 +351,7 @@ impl VerifyingKey for Ed25519PublicKey {
             return Err(Error::Crypto(CryptoError::IncompatibleAlgorithms));
         }
 
-        self.verify_digest(input, signature)
+        self.verify_input(input, signature)
     }
 }
 
@@ -512,6 +514,10 @@ impl HashImpl for Sha1 {
     fn hasher() -> Self::Context {
         <Self::Context as Digest>::new()
     }
+
+    fn digest(data: impl Writable) -> HashOutput {
+        buffered_digest(Self::hasher(), data)
+    }
 }
 
 impl HashImpl for Sha256 {
@@ -520,6 +526,10 @@ impl HashImpl for Sha256 {
     fn hasher() -> Self::Context {
         <Self::Context as Digest>::new()
     }
+
+    fn digest(data: impl Writable) -> HashOutput {
+        buffered_digest(Self::hasher(), data)
+    }
 }
 
 impl HashImpl for Sha512 {
@@ -527,6 +537,10 @@ impl HashImpl for Sha512 {
 
     fn hasher() -> Self::Context {
         <Self::Context as Digest>::new()
+    }
+
+    fn digest(data: impl Writable) -> HashOutput {
+        buffered_digest(Self::hasher(), data)
     }
 }
 

@@ -28,8 +28,7 @@ impl MessageAuthenticator {
     /// DNS name.
     pub async fn txt_raw_lookup(&self, key: impl ToFqdn) -> crate::Result<Vec<u8>> {
         let key = key.to_fqdn();
-        Ok(self
-            .query_txt(key.as_ref())
+        Ok(Box::pin(self.query_txt(key.as_ref()))
             .await?
             .entry
             .into_iter()
@@ -65,14 +64,14 @@ impl MessageAuthenticator {
         key: impl ToFqdn,
         cache: Option<&impl ResolverCache<Box<str>, TxtRecord>>,
     ) -> crate::Result<Arc<T>> {
-        let key = key.to_fqdn();
         if let Some(result) = cache
             .as_ref()
-            .and_then(|c| c.get::<str>(key.as_ref()))
+            .and_then(|c| c.get::<str>(&key.to_fqdn_in(&mut None)))
             .and_then(T::unwrap_txt)
         {
             return result;
         }
+        let key = key.to_fqdn();
 
         let DnsEntry {
             entry: records,
@@ -116,10 +115,13 @@ impl MessageAuthenticator {
         key: impl ToFqdn,
         cache: Option<&impl ResolverCache<Box<str>, Result<RecordSet<Mx>, Negative>>>,
     ) -> crate::Result<RecordSet<Mx>> {
-        let key = key.to_fqdn();
-        if let Some(value) = cache.as_ref().and_then(|c| c.get::<str>(key.as_ref())) {
+        if let Some(value) = cache
+            .as_ref()
+            .and_then(|c| c.get::<str>(&key.to_fqdn_in(&mut None)))
+        {
             return value.map_err(Error::from);
         }
+        let key = key.to_fqdn();
 
         let DnsEntry {
             entry: mx_records,
@@ -185,10 +187,13 @@ impl MessageAuthenticator {
         key: impl ToFqdn,
         cache: Option<&impl ResolverCache<Box<str>, Result<RecordSet<Ipv4Addr>, Negative>>>,
     ) -> crate::Result<RecordSet<Ipv4Addr>> {
-        let key = key.to_fqdn();
-        if let Some(value) = cache.as_ref().and_then(|c| c.get::<str>(key.as_ref())) {
+        if let Some(value) = cache
+            .as_ref()
+            .and_then(|c| c.get::<str>(&key.to_fqdn_in(&mut None)))
+        {
             return value.map_err(Error::from);
         }
+        let key = key.to_fqdn();
 
         let ipv4_lookup = match self.resolve_ipv4(key.as_ref()).await {
             Ok(entry) => entry,
@@ -247,10 +252,13 @@ impl MessageAuthenticator {
         key: impl ToFqdn,
         cache: Option<&impl ResolverCache<Box<str>, Result<RecordSet<Ipv6Addr>, Negative>>>,
     ) -> crate::Result<RecordSet<Ipv6Addr>> {
-        let key = key.to_fqdn();
-        if let Some(value) = cache.as_ref().and_then(|c| c.get::<str>(key.as_ref())) {
+        if let Some(value) = cache
+            .as_ref()
+            .and_then(|c| c.get::<str>(&key.to_fqdn_in(&mut None)))
+        {
             return value.map_err(Error::from);
         }
+        let key = key.to_fqdn();
 
         let ipv6_lookup = match self.resolve_ipv6(key.as_ref()).await {
             Ok(entry) => entry,
@@ -407,10 +415,10 @@ impl MessageAuthenticator {
         cache_ipv4: Option<&impl ResolverCache<Box<str>, Result<RecordSet<Ipv4Addr>, Negative>>>,
         cache_ipv6: Option<&impl ResolverCache<Box<str>, Result<RecordSet<Ipv6Addr>, Negative>>>,
     ) -> crate::Result<bool> {
-        let key = key.to_fqdn();
-        match cached_exists(key.as_ref(), cache_ipv4, cache_ipv6) {
+        let cached = cached_exists(&key.to_fqdn_in(&mut None), cache_ipv4, cache_ipv6);
+        match cached {
             Some(exists) => Ok(exists),
-            None => self.resolve_exists(key.as_ref()).await,
+            None => self.resolve_exists(&key.to_fqdn()).await,
         }
     }
 }

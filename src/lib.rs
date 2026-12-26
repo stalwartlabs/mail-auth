@@ -17,6 +17,7 @@ pub mod arc;
 pub mod auth_results;
 mod authenticator;
 pub mod crypto;
+mod digests;
 pub mod dkim;
 pub mod dkim2;
 pub mod dmarc;
@@ -33,7 +34,7 @@ pub(crate) mod scan;
 pub mod signer;
 pub mod spf;
 pub mod stream;
-#[cfg(any(feature = "test", fuzzing))]
+#[cfg(any(test, feature = "test", fuzzing))]
 #[doc(hidden)]
 pub mod testing;
 pub(crate) mod utf8;

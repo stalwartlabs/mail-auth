@@ -7,6 +7,7 @@
 use super::{ChainedHeaderIterator, HeaderIterator, HeaderStream};
 use super::{HeaderFolder, MAX_HEADER_LINE_LEN};
 use crate::headers::{AuthenticatedHeader, HeaderParser, Writer};
+use std::cell::OnceCell;
 
 #[test]
 fn header_iterator() {
@@ -139,7 +140,8 @@ fn chained_header_iterator() {
         ("Received", " d\n"),
     ]
     .into_iter();
-    let mut it = ChainedHeaderIterator::new(parts.iter().copied());
+    let joined = OnceCell::new();
+    let mut it = ChainedHeaderIterator::new(parts.iter().copied(), &joined);
 
     while let Some((k, v)) = it.next_header() {
         assert_eq!(
@@ -151,6 +153,74 @@ fn chained_header_iterator() {
         );
     }
     assert_eq!(it.body(), b"hey");
+    assert!(joined.get().is_none());
+}
+
+type Field<'x> = (&'x [u8], &'x [u8]);
+
+fn read<'x>(mut stream: impl HeaderStream<'x>) -> (Vec<Field<'x>>, &'x [u8]) {
+    let mut headers = Vec::new();
+    while let Some(header) = stream.next_header() {
+        headers.push(header);
+    }
+    (headers, stream.body())
+}
+
+// One to five chunks, cut at any place and also empty, are read like the message in one piece.
+#[test]
+fn chained_header_iterator_matches_one_piece() {
+    for message in [
+        "",
+        "\r\n",
+        "body",
+        "\r\nbody\r\n",
+        "A: b\r\n",
+        "A: b\r\n\r\n",
+        "A: b\r\nC: d",
+        "A: b\r\n c\r\nD:\r\n\t \r\n\r\ne: f\r\n g",
+        "A: b\n c\nD:e\n\nf\n\ng",
+        " A: b\r\nC\nD : e\r\r\n\r\nf",
+        "A: b\r\nno colon\r\nC: d\r\n\r\ne",
+    ] {
+        let bytes = message.as_bytes();
+        let expected = read(HeaderIterator::new(bytes));
+        let cuts = 0..=bytes.len();
+        for (a, b) in cuts.clone().flat_map(|b| (0..=b).map(move |a| (a, b))) {
+            for c in [b, (b + 1).min(bytes.len()), bytes.len()] {
+                let chunks = [&bytes[..a], &bytes[a..b], &bytes[b..c], &bytes[c..], b""];
+                let joined = OnceCell::new();
+                assert_eq!(
+                    read(ChainedHeaderIterator::new(chunks.into_iter(), &joined)),
+                    expected,
+                    "{chunks:?}"
+                );
+            }
+        }
+    }
+}
+
+// Chunks that end between header fields are read in place, with the body in the last one.
+#[test]
+fn chained_header_iterator_copies_only_split_parts() {
+    for (chunks, copied) in [
+        (&["A: b\r\n", "C: d\r\n\r\ne"][..], None),
+        (&["", "A: b\r\n", "", "C: d\r\n", "\r\ne", ""], None),
+        (
+            &["A: b\r\nC: d\r\n", " e\r\n", "\r\nf"],
+            Some("C: d\r\n e\r\n\r\nf"),
+        ),
+        (&["A: b\r\nC", ": d\r\n\r\ne"], Some("C: d\r\n\r\ne")),
+        (&["A: b\r\n\r\ne", "f"], Some("\r\nef")),
+    ] {
+        let joined = OnceCell::new();
+        let parts = chunks.iter().map(|chunk| chunk.as_bytes());
+        read(ChainedHeaderIterator::new(parts, &joined));
+        assert_eq!(
+            joined.get().map(Vec::as_slice),
+            copied.map(str::as_bytes),
+            "{chunks:?}"
+        );
+    }
 }
 
 fn fold(header: &[u8]) -> Vec<u8> {

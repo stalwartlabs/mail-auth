@@ -19,8 +19,8 @@ use crate::{DnsError, crypto::CryptoError};
 use encodify::base32;
 
 use super::{
-    AtpsRecord, DkimError, DkimReportRecord, HashAlgorithm, RR_DNS, RR_EXPIRATION, RR_OTHER,
-    RR_SIGNATURE, RR_VERIFICATION, Signature,
+    AtpsRecord, DkimError, DkimReportRecord, RR_DNS, RR_EXPIRATION, RR_OTHER, RR_SIGNATURE,
+    RR_VERIFICATION, Signature,
 };
 
 impl MessageAuthenticator {
@@ -120,15 +120,15 @@ impl MessageAuthenticator {
                 continue;
             }
 
-            let ha = HashAlgorithm::from(signature.a);
-            let bh = &message
-                .body_hashes
-                .iter()
-                .find(|(c, h, l, _)| c == &signature.cb && h == &ha && l == &signature.l)
-                .unwrap()
-                .3;
+            let body_hash = match message.body_hash(signature.into()) {
+                Ok(body_hash) => body_hash,
+                Err(err) => {
+                    output.push(DkimOutput::neutral(err).with_signature(signature));
+                    continue;
+                }
+            };
 
-            if bh != &signature.bh {
+            if body_hash.as_ref() != signature.bh {
                 output.push(
                     DkimOutput::neutral(Error::Dkim(DkimError::BodyHashMismatch))
                         .with_signature(signature),

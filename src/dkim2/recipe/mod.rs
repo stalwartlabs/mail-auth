@@ -18,6 +18,8 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
+pub(crate) mod diff;
+pub(crate) mod revision;
 mod serde;
 
 /// The recipes of a `Message-Instance` `r=` tag (§5).
@@ -201,14 +203,12 @@ impl Recipe {
 
         let orig_body = original.raw_body();
         let mod_body = modified.raw_body();
-        let body = if orig_body == mod_body {
+        let body = if std::ptr::eq(orig_body, mod_body) || orig_body == mod_body {
             BodyRecipe::None
         } else if has_bare_line_break(orig_body) {
             BodyRecipe::Unreconstructable
         } else {
-            let orig_lines = body_lines(orig_body);
-            let mod_lines = body_lines(mod_body);
-            BodyRecipe::Steps(diff_steps(&orig_lines, &mod_lines, |_| true)?)
+            BodyRecipe::Steps(diff::diff_body(orig_body, mod_body)?)
         };
 
         Ok(Recipe { headers, body })
@@ -521,10 +521,23 @@ fn copy_range(
 }
 
 fn has_bare_line_break(value: &[u8]) -> bool {
-    memchr::memchr2_iter(b'\r', b'\n', value).any(|pos| match value.get(pos) {
-        Some(b'\r') => value.get(pos + 1) != Some(&b'\n'),
-        _ => pos.checked_sub(1).and_then(|prev| value.get(prev)) != Some(&b'\r'),
-    })
+    const BLOCK_LEN: usize = 4096;
+    let Some((_, following)) = value.split_first() else {
+        return false;
+    };
+    value.first() == Some(&b'\n')
+        || value.last() == Some(&b'\r')
+        || value
+            .chunks(BLOCK_LEN)
+            .zip(following.chunks(BLOCK_LEN))
+            .any(|(block, following)| {
+                block
+                    .iter()
+                    .zip(following)
+                    .fold(false, |bare, (&ch, &next)| {
+                        bare | ((ch == b'\r') != (next == b'\n'))
+                    })
+            })
 }
 
 fn is_folded_value(value: &[u8]) -> bool {

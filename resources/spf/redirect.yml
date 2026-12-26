@@ -55,3 +55,42 @@ tests:
     sender: sender@geometry.ooo
     ip: 178.154.239.94
     expect: pass
+
+---
+name: Redirect inside nested includes
+records:
+  spf: leaf.incred.org v=spf1 ip4:192.0.2.0/24 -all
+  spf: softfail.incred.org v=spf1 ~all
+  spf: pass.incred.org v=spf1 include:leaf.incred.org -all
+  spf: negated.incred.org v=spf1 -include:leaf.incred.org +all
+  spf: topass.incred.org v=spf1 redirect=pass.incred.org
+  spf: tonegated.incred.org v=spf1 redirect=negated.incred.org
+  spf: fail.incred.org v=spf1 -include:topass.incred.org +all
+  spf: resume.incred.org v=spf1 include:tonegated.incred.org ip4:192.0.2.1 -all
+  spf: after.incred.org v=spf1 include:tonegated.incred.org redirect=softfail.incred.org
+  spf: skipped.incred.org v=spf1 ?include:topass.incred.org redirect=softfail.incred.org
+tests:
+  - domain: fail.incred.org
+    sender: sender@fail.incred.org
+    ip: 192.0.2.1
+    expect: fail
+  - domain: fail.incred.org
+    sender: sender@fail.incred.org
+    ip: 198.51.100.1
+    expect: pass
+  - domain: resume.incred.org
+    sender: sender@resume.incred.org
+    ip: 192.0.2.1
+    expect: pass
+  - domain: after.incred.org
+    sender: sender@after.incred.org
+    ip: 192.0.2.1
+    expect: softfail
+  - domain: skipped.incred.org
+    sender: sender@skipped.incred.org
+    ip: 192.0.2.1
+    expect: neutral
+  - domain: skipped.incred.org
+    sender: sender@skipped.incred.org
+    ip: 198.51.100.1
+    expect: softfail

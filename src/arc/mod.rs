@@ -43,6 +43,8 @@ use crate::{
     signer::NeedDomain,
 };
 
+pub(crate) const MAX_ARC_SETS: usize = 50;
+
 /// An ARC-specific error, carried as [`Error::Arc`](crate::Error::Arc).
 ///
 /// Produced while parsing ARC headers, verifying a chain or sealing a
@@ -57,7 +59,8 @@ pub enum ArcError {
     InvalidInstance(u32),
     /// The `cv=` tag of an `ARC-Seal` is missing or malformed, is not `none`
     /// on instance 1 or not `pass` on later instances, or a chain with
-    /// `cv=fail` was given to [`ArcSealer::seal`].
+    /// `cv=fail`, with 50 sets, or one that could not be read, was given to
+    /// [`ArcSealer::seal`].
     InvalidChainValidation,
     /// An `ARC-Seal` carries an `h=` tag, which RFC 8617 Section 4.1.3
     /// forbids.

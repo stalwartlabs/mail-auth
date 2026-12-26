@@ -44,39 +44,39 @@ impl From<QueryError> for Error {
 #[cfg(not(any(test, feature = "test")))]
 impl MessageAuthenticator {
     pub(crate) fn resolve_txt(&self, key: &str) -> impl Future<Output = QueryResult<Vec<Vec<u8>>>> {
-        self.query_txt(key)
+        Box::pin(self.query_txt(key))
     }
 
     pub(crate) fn resolve_mx(
         &self,
         key: &str,
     ) -> impl Future<Output = QueryResult<Vec<(u16, Box<str>)>>> {
-        self.query_mx(key)
+        Box::pin(self.query_mx(key))
     }
 
     pub(crate) fn resolve_ipv4(
         &self,
         key: &str,
     ) -> impl Future<Output = QueryResult<Arc<[Ipv4Addr]>>> {
-        self.query_ipv4(key)
+        Box::pin(self.query_ipv4(key))
     }
 
     pub(crate) fn resolve_ipv6(
         &self,
         key: &str,
     ) -> impl Future<Output = QueryResult<Arc<[Ipv6Addr]>>> {
-        self.query_ipv6(key)
+        Box::pin(self.query_ipv6(key))
     }
 
     pub(crate) fn resolve_ptr(
         &self,
         addr: IpAddr,
     ) -> impl Future<Output = QueryResult<Arc<[Box<str>]>>> {
-        self.query_ptr(addr)
+        Box::pin(self.query_ptr(addr))
     }
 
     pub(crate) fn resolve_exists(&self, key: &str) -> impl Future<Output = crate::Result<bool>> {
-        self.query_exists(key)
+        Box::pin(self.query_exists(key))
     }
 }
 
@@ -87,7 +87,7 @@ impl MessageAuthenticator {
             return mock_query(key);
         }
 
-        self.query_txt(key).await
+        Box::pin(self.query_txt(key)).await
     }
 
     pub(crate) async fn resolve_mx(&self, key: &str) -> QueryResult<Vec<(u16, Box<str>)>> {
@@ -95,7 +95,7 @@ impl MessageAuthenticator {
             return mock_query(key);
         }
 
-        self.query_mx(key).await
+        Box::pin(self.query_mx(key)).await
     }
 
     pub(crate) async fn resolve_ipv4(&self, key: &str) -> QueryResult<Arc<[Ipv4Addr]>> {
@@ -103,7 +103,7 @@ impl MessageAuthenticator {
             return mock_query(key);
         }
 
-        self.query_ipv4(key).await
+        Box::pin(self.query_ipv4(key)).await
     }
 
     pub(crate) async fn resolve_ipv6(&self, key: &str) -> QueryResult<Arc<[Ipv6Addr]>> {
@@ -111,7 +111,7 @@ impl MessageAuthenticator {
             return mock_query(key);
         }
 
-        self.query_ipv6(key).await
+        Box::pin(self.query_ipv6(key)).await
     }
 
     pub(crate) async fn resolve_ptr(&self, addr: IpAddr) -> QueryResult<Arc<[Box<str>]>> {
@@ -119,7 +119,7 @@ impl MessageAuthenticator {
             return mock_query(&addr.to_string());
         }
 
-        self.query_ptr(addr).await
+        Box::pin(self.query_ptr(addr)).await
     }
 
     pub(crate) async fn resolve_exists(&self, key: &str) -> crate::Result<bool> {
@@ -130,7 +130,7 @@ impl MessageAuthenticator {
             };
         }
 
-        self.query_exists(key).await
+        Box::pin(self.query_exists(key)).await
     }
 }
 

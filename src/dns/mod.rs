@@ -215,7 +215,19 @@ pub trait ToFqdn {
     /// Returns the name lowercased and with a trailing dot. Borrows when the
     /// name is already in that form.
     fn to_fqdn(&self) -> Cow<'_, str>;
+
+    /// Same as [`to_fqdn`](Self::to_fqdn), but may write the name to `buf`
+    /// instead of allocating.
+    #[doc(hidden)]
+    fn to_fqdn_in<'x>(&'x self, _buf: &'x mut FqdnBuf) -> Cow<'x, str> {
+        self.to_fqdn()
+    }
 }
+
+#[doc(hidden)]
+pub type FqdnBuf = Option<[u8; MAX_FQDN_LEN]>;
+
+const MAX_FQDN_LEN: usize = 256;
 
 impl<T: AsRef<str>> ToFqdn for T {
     fn to_fqdn(&self) -> Cow<'_, str> {
@@ -241,6 +253,24 @@ impl<T: AsRef<str>> ToFqdn for T {
                 fqdn.push('.');
             }
             Cow::Owned(fqdn)
+        }
+    }
+
+    fn to_fqdn_in<'x>(&'x self, buf: &'x mut FqdnBuf) -> Cow<'x, str> {
+        let value = self.as_ref();
+        if value.ends_with('.') || !value.is_ascii() {
+            return self.to_fqdn();
+        }
+        let buf = buf.insert([0; MAX_FQDN_LEN]);
+        let Some([name @ .., dot]) = buf.get_mut(..=value.len()) else {
+            return self.to_fqdn();
+        };
+        name.copy_from_slice(value.as_bytes());
+        name.make_ascii_lowercase();
+        *dot = b'.';
+        match buf.get(..=value.len()).map(std::str::from_utf8) {
+            Some(Ok(fqdn)) => Cow::Borrowed(fqdn),
+            _ => self.to_fqdn(),
         }
     }
 }
@@ -309,8 +339,41 @@ pub(crate) fn decimal_u8(value: u8, buf: &mut [u8; 3]) -> &[u8] {
 
 #[cfg(test)]
 mod test {
-    use super::ToReverseName;
+    use super::{MAX_FQDN_LEN, ToFqdn, ToReverseName};
+    use std::borrow::Cow;
     use std::net::IpAddr;
+
+    // The name written to the buffer equals the allocated one, at every length around the limit.
+    #[test]
+    fn fqdn_in_buffer() {
+        let mut names = [
+            "",
+            ".",
+            "example.org",
+            "example.org.",
+            "Example.ORG",
+            "Example.ORG.",
+            "_dmarc.Example.org",
+            "b\u{fc}cher.example",
+            "B\u{dc}CHER.example.",
+            "example.org..",
+        ]
+        .map(String::from)
+        .to_vec();
+        for len in MAX_FQDN_LEN - 3..=MAX_FQDN_LEN + 3 {
+            names.push("a".repeat(len));
+            names.push("A".repeat(len));
+            names.push(format!("{}.", "a".repeat(len - 1)));
+            names.push(format!("{}.", "A".repeat(len - 1)));
+        }
+        for name in names {
+            assert_eq!(name.to_fqdn_in(&mut None), name.to_fqdn(), "{name:?}");
+        }
+        assert!(matches!(
+            "Example.org".to_fqdn_in(&mut None),
+            Cow::Borrowed("example.org.")
+        ));
+    }
 
     #[test]
     fn reverse_lookup_addr() {

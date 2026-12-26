@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0 OR MIT
  */
 
+use super::diff::{diff_lines, diff_middle};
 use super::*;
 
 fn r_headers(name: &str, steps: Vec<Step>) -> Recipe {
@@ -1086,6 +1087,128 @@ fn apply_body_recipe_matches_indexed_application() {
                         "body {body:?}, steps {steps:?}"
                     );
                 }
+            }
+        }
+    }
+}
+
+// Pseudo-random messages and recipe sequences hash the same as references and written out.
+#[test]
+fn revisions_match_written() {
+    random_scripts(40_000, 256, crate::testing::assert_revisions_match_written);
+}
+
+// Copies on both sides of a long body find the same lines from either end.
+#[test]
+fn long_bodies_match_written() {
+    use crate::dkim2::{
+        Dkim2Hash,
+        canonicalize::{body_digests, digests},
+        recipe::revision::RevisionBody,
+    };
+
+    const WANTED: [bool; Dkim2Hash::COUNT] = [true; Dkim2Hash::COUNT];
+    for ending in ["", "\r\n", "\r", "\n\n", "last", "last\r"] {
+        for lines in [1, 63, 64, 65, 66, 127, 128, 129, 130, 200] {
+            let mut body = String::new();
+            for line in 1..=lines {
+                body.push_str(&format!("{line}\r\n"));
+            }
+            body.push_str(ending);
+            for end in (1..=lines + 2).filter(|end| end % 7 < 3 || lines < *end + 3) {
+                let steps = [
+                    Step::Copy { start: 1, end },
+                    Step::Data(vec!["new".to_string()]),
+                    Step::Copy {
+                        start: end + 2,
+                        end: lines + 1,
+                    },
+                ];
+                let mut written = Vec::new();
+                apply_body_recipe(body.as_bytes(), &steps, &mut written);
+                assert_eq!(
+                    digests(
+                        &RevisionBody::Received(body.as_bytes()).apply(&steps),
+                        WANTED
+                    ),
+                    body_digests(&written, WANTED),
+                    "{lines} lines, {ending:?}, copy to {end}"
+                );
+            }
+        }
+    }
+}
+
+fn random_scripts(rounds: usize, max_len: usize, mut check: impl FnMut(&[u8])) {
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut script = Vec::with_capacity(max_len);
+    for round in 0..rounds {
+        script.clear();
+        for _ in 0..16 + round % (max_len - 16) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            script.push((state >> 56) as u8);
+        }
+        check(&script);
+    }
+}
+
+// Bodies with many repeated lines give the recipe of a full comparison.
+#[test]
+fn body_diff_matches_full() {
+    random_scripts(40_000, 200, crate::testing::assert_body_diff_matches_full);
+}
+
+// The same for every pair of short bodies made of two different lines.
+#[test]
+fn body_diff_matches_full_when_short() {
+    let bodies = (0..=6u32)
+        .flat_map(|len| (0..1u32 << len).map(move |bits| (len, bits)))
+        .map(|(len, bits)| {
+            (0..len)
+                .map(|line| ["a\r\n", "b\r\n"][(bits >> line & 1) as usize])
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>();
+    for original in &bodies {
+        for modified in &bodies {
+            assert_eq!(
+                diff_middle(original.as_bytes(), modified.as_bytes()),
+                diff_lines(original.as_bytes(), modified.as_bytes()),
+                "{original:?} to {modified:?}"
+            );
+        }
+    }
+}
+
+// Every short value, and breaks around the block boundary, against a byte-by-byte rule.
+#[test]
+fn bare_line_breaks_are_found() {
+    let expected = |value: &[u8]| {
+        value.iter().enumerate().any(|(pos, &ch)| match ch {
+            b'\r' => value.get(pos + 1) != Some(&b'\n'),
+            b'\n' => pos == 0 || value[pos - 1] != b'\r',
+            _ => false,
+        })
+    };
+    for len in 0..=7u32 {
+        for mut index in 0..3usize.pow(len) {
+            let mut value = Vec::new();
+            for _ in 0..len {
+                value.push(b"\r\nx"[index % 3]);
+                index /= 3;
+            }
+            assert_eq!(has_bare_line_break(&value), expected(&value), "{value:?}");
+            for pad in 4090..=4097 {
+                let mut long = vec![b'x'; pad];
+                long.extend_from_slice(&value);
+                long.extend_from_slice(b"end");
+                assert_eq!(
+                    has_bare_line_break(&long),
+                    expected(&long),
+                    "{pad}, {value:?}"
+                );
             }
         }
     }

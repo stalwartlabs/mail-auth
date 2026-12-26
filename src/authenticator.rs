@@ -11,6 +11,8 @@ use hickory_resolver::TokioResolver;
 use std::time::Duration;
 
 pub(crate) const DEFAULT_MAX_NEGATIVE_TTL: Duration = Duration::from_secs(3600);
+pub(crate) const DEFAULT_MAX_DKIM2_RECREATED_BODY: u64 = 256 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_DKIM2_LOOKUP_TIME: Duration = Duration::from_secs(20);
 
 /// Entry point for every verifier and DNS lookup in this crate.
 ///
@@ -41,6 +43,8 @@ pub(crate) const DEFAULT_MAX_NEGATIVE_TTL: Duration = Duration::from_secs(3600);
 pub struct MessageAuthenticator {
     pub(crate) resolver: TokioResolver,
     pub(crate) max_negative_ttl: Duration,
+    pub(crate) max_dkim2_recreated_body: u64,
+    pub(crate) max_dkim2_lookup_time: Duration,
 }
 
 /// Entry point for every verifier and DNS lookup in this crate.
@@ -72,6 +76,8 @@ pub struct MessageAuthenticator {
 pub struct MessageAuthenticator {
     pub(crate) resolver: DohResolver,
     pub(crate) max_negative_ttl: Duration,
+    pub(crate) max_dkim2_recreated_body: u64,
+    pub(crate) max_dkim2_lookup_time: Duration,
 }
 
 impl MessageAuthenticator {
@@ -92,6 +98,34 @@ impl MessageAuthenticator {
     /// kept in the DNS caches.
     pub fn with_max_negative_ttl(mut self, ttl: Duration) -> Self {
         self.max_negative_ttl = ttl;
+        self
+    }
+
+    /// Sets how many bytes of earlier bodies
+    /// [`verify_dkim2`](Self::verify_dkim2) recreates from the recipes of one
+    /// message; 256 MiB by default. The body as received does not count, nor
+    /// does a hop that left the body unchanged.
+    ///
+    /// A message that needs more gets
+    /// [`Dkim2Result::PermError`](crate::Dkim2Result::PermError) with
+    /// [`Dkim2Error::BodyNotAvailable`](crate::dkim2::Dkim2Error::BodyNotAvailable).
+    pub fn with_max_dkim2_recreated_body(mut self, bytes: u64) -> Self {
+        self.max_dkim2_recreated_body = bytes;
+        self
+    }
+
+    /// Sets how long one DKIM2 verification keeps starting DNS lookups for
+    /// public keys and Domain Policy Records; 20 seconds by default. A lookup
+    /// that has started is not interrupted.
+    ///
+    /// A message that needs another lookup after that time gets
+    /// [`Dkim2Result::TempError`](crate::Dkim2Result::TempError) with
+    /// [`Dkim2Error::PublicKeyFetch`](crate::dkim2::Dkim2Error::PublicKeyFetch)
+    /// or [`Dkim2Error::PolicyFetch`](crate::dkim2::Dkim2Error::PolicyFetch),
+    /// unless a signature that was checked fails. With a DNS cache, a later
+    /// attempt finds the keys fetched so far.
+    pub fn with_max_dkim2_lookup_time(mut self, time: Duration) -> Self {
+        self.max_dkim2_lookup_time = time;
         self
     }
 }

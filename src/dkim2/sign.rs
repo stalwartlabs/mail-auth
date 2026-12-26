@@ -12,14 +12,15 @@ use super::{
     MessageInstance, Signature, SignatureValue,
     parse::{MAX_SIGNATURE_VALUES, is_domain, is_textstring},
     recipe::Recipe,
-    verify::{FromDomain, FromMatch, StateHashes, check_custody, check_mail_from_domain},
+    verify::{FromDomain, FromMatch, check_custody, check_mail_from_domain},
 };
 use crate::SystemTime;
 use crate::dkim2::BodyRecipe;
 use crate::{
     AuthenticatedMessage, Error,
     crypto::SigningKey,
-    dkim2::canonicalize::{CanonicalizedHeaderWriter, Digests, body_digests, header_digests},
+    digests::UnsharedDigests,
+    dkim2::canonicalize::{CanonicalizedHeaderWriter, DigestRefs},
     dns::to_a_label,
     headers::{Header, Writable, Writer},
     signer::Ready,
@@ -318,16 +319,14 @@ impl Dkim2Signer<Ready> {
         R: IntoIterator<Item: AsRef<str>>,
         I: Into<String>,
     {
-        let modified = modified.try_into()?;
-        let new_instance =
-            MessageInstance::from_message(&modified, Some(&original.try_into()?), &self.hashes)?;
-
-        self.sign_internal(&modified, hop, new_instance.as_ref(), verified, now, None)
-            .map(|(signature, policy_domain)| Dkim2Signed {
-                message_instance: new_instance,
-                signature,
-                policy_domain,
-            })
+        self.sign_message_at(
+            &modified.try_into()?,
+            Some(&original.try_into()?),
+            hop,
+            verified,
+            now,
+            Some(&mut UnsharedDigests::default()),
+        )
     }
 
     /// Signs a changed message with a caller-supplied recipe.
@@ -396,16 +395,9 @@ impl Dkim2Signer<Ready> {
             if instance.m != expected {
                 return Err(Error::Dkim2(Dkim2Error::InstanceSyntax(instance.m)));
             }
-            let named = instance.hashes.iter().filter_map(|hash| hash.name.known());
-            modified
-                .streamed_dkim2_digests(named)?
-                .map(StateHashes::with_body)
-                .unwrap_or_default()
-                .check(instance, &modified.headers, Some(modified.raw_body()))
-                .map_err(|failure| Error::Dkim2(failure.into_error()))?;
+            check_message(modified, instance, None)?;
         }
-        let body = modified.streamed_dkim2_digests([])?;
-        self.sign_internal(modified, hop, instance, verified, now(), body)
+        self.sign_internal(modified, hop, instance, verified, now(), None)
             .map(|(signature, policy_domain)| Dkim2Signed {
                 message_instance: None,
                 signature,
@@ -436,7 +428,7 @@ impl Dkim2Signer<Ready> {
         R: IntoIterator<Item: AsRef<str>>,
         I: Into<String>,
     {
-        self.sign_message_at(message, None, hop, verified, now())
+        self.sign_message_at(message, None, hop, verified, now(), None)
     }
 
     /// Signs an already parsed message whose content changed.
@@ -462,7 +454,7 @@ impl Dkim2Signer<Ready> {
         R: IntoIterator<Item: AsRef<str>>,
         I: Into<String>,
     {
-        self.sign_message_at(modified, Some(original), hop, verified, now())
+        self.sign_message_at(modified, Some(original), hop, verified, now(), None)
     }
 
     pub(crate) fn sign_message_at<'x, A, R, I>(
@@ -472,16 +464,21 @@ impl Dkim2Signer<Ready> {
         hop: Hop<A, R, I>,
         verified: Option<&Dkim2Output<'_>>,
         now: u64,
+        mut unshared: Option<&mut UnsharedDigests>,
     ) -> crate::Result<Dkim2Signed>
     where
         A: AsRef<str>,
         R: IntoIterator<Item: AsRef<str>>,
         I: Into<String>,
     {
-        let new_instance = MessageInstance::from_message(message, original, &self.hashes)?;
-        let body = message.streamed_dkim2_digests([])?;
+        let new_instance = MessageInstance::from_message_with(
+            message,
+            original,
+            &self.hashes,
+            unshared.as_deref_mut(),
+        )?;
 
-        self.sign_internal(message, hop, new_instance.as_ref(), verified, now, body)
+        self.sign_internal(message, hop, new_instance.as_ref(), verified, now, unshared)
             .map(|(signature, policy_domain)| Dkim2Signed {
                 message_instance: new_instance,
                 signature,
@@ -502,15 +499,14 @@ impl Dkim2Signer<Ready> {
         R: IntoIterator<Item: AsRef<str>>,
         I: Into<String>,
     {
-        let message = message.try_into()?;
-        let new_instance = MessageInstance::from_message(&message, None, &self.hashes)?;
-
-        self.sign_internal(&message, hop, new_instance.as_ref(), verified, now, None)
-            .map(|(signature, policy_domain)| Dkim2Signed {
-                message_instance: new_instance,
-                signature,
-                policy_domain,
-            })
+        self.sign_message_at(
+            &message.try_into()?,
+            None,
+            hop,
+            verified,
+            now,
+            Some(&mut UnsharedDigests::default()),
+        )
     }
 
     pub(crate) fn sign_with_recipe_at<'x, M, A, R, I>(
@@ -529,7 +525,12 @@ impl Dkim2Signer<Ready> {
     {
         recipe.validate()?;
         let message = modified.try_into()?;
-        let new_instance = MessageInstance::from_recipe(&message, Some(recipe), &self.hashes)?;
+        let new_instance = MessageInstance::from_recipe_with(
+            &message,
+            Some(recipe),
+            &self.hashes,
+            Some(&mut UnsharedDigests::default()),
+        )?;
 
         self.sign_internal(&message, hop, new_instance.as_ref(), verified, now, None)
             .map(|(signature, policy_domain)| Dkim2Signed {
@@ -546,7 +547,7 @@ impl Dkim2Signer<Ready> {
         new_instance: Option<&MessageInstance>,
         verified: Option<&Dkim2Output<'_>>,
         now: u64,
-        body: Option<Digests>,
+        unshared: Option<&mut UnsharedDigests>,
     ) -> crate::Result<(Signature, Option<Box<str>>)>
     where
         A: AsRef<str>,
@@ -611,10 +612,7 @@ impl Dkim2Signer<Ready> {
             && let Some(highest) = instances.last()
             && !verified.is_some_and(|output| output.covers(parsed))
         {
-            body.map(StateHashes::with_body)
-                .unwrap_or_default()
-                .check(&highest.header, &parsed.headers, Some(parsed.raw_body()))
-                .map_err(|failure| Error::Dkim2(failure.into_error()))?;
+            check_message(parsed, &highest.header, unshared)?;
         }
 
         let mut flags = Vec::with_capacity(self.flags.len() + 1);
@@ -817,11 +815,23 @@ impl MessageInstance {
         original: Option<&AuthenticatedMessage<'_>>,
         hashes: &[Dkim2Hash],
     ) -> crate::Result<Option<Self>> {
+        Self::from_message_with(message, original, hashes, None)
+    }
+
+    fn from_message_with(
+        message: &AuthenticatedMessage<'_>,
+        original: Option<&AuthenticatedMessage<'_>>,
+        hashes: &[Dkim2Hash],
+        unshared: Option<&mut UnsharedDigests>,
+    ) -> crate::Result<Option<Self>> {
         let recipe = original
-            .map(|original| Recipe::diff(original, message))
+            .map(|original| {
+                message.reuse_dkim2_body_digests(original);
+                Recipe::diff(original, message)
+            })
             .transpose()?
             .filter(|r| !r.headers.is_empty() || r.body != BodyRecipe::None);
-        Self::from_recipe(message, recipe, hashes)
+        Self::from_recipe_with(message, recipe, hashes, unshared)
     }
 
     /// Builds a `Message-Instance` for `message` carrying `recipe`.
@@ -840,41 +850,31 @@ impl MessageInstance {
         recipe: Option<Recipe>,
         hashes: &[Dkim2Hash],
     ) -> crate::Result<Option<Self>> {
-        if recipe.is_none() && !message.dkim2_instances.is_empty() {
-            return Ok(None);
-        }
-        let body = message.streamed_dkim2_digests(hashes.iter().copied())?;
-        Ok(Self::from_recipe_with_body(message, recipe, hashes, body))
+        Self::from_recipe_with(message, recipe, hashes, None)
     }
 
-    pub(crate) fn from_recipe_with_body(
+    fn from_recipe_with(
         message: &AuthenticatedMessage<'_>,
         recipe: Option<Recipe>,
         hashes: &[Dkim2Hash],
-        body: Option<Digests>,
-    ) -> Option<Self> {
+        unshared: Option<&mut UnsharedDigests>,
+    ) -> crate::Result<Option<Self>> {
+        if recipe.is_none() && !message.dkim2_instances.is_empty() {
+            return Ok(None);
+        }
         let instances = message.dkim2_instances.as_slice();
-
-        if !instances.is_empty() && recipe.is_none() {
-            return None;
-        }
-        let mut wanted = [false; Dkim2Hash::COUNT];
-        for hash in hashes {
-            if let Some(slot) = wanted.get_mut(hash.index()) {
-                *slot = true;
-            }
-        }
-        let header_hashes = header_digests(message.headers.iter().copied(), wanted);
-        let body_hashes = body.unwrap_or_else(|| body_digests(message.raw_body(), wanted));
-        let digest = |digests: &Digests, hash: Dkim2Hash| {
+        let wanted = Dkim2Hash::wanted(hashes.iter().copied());
+        let (header_hashes, body_hashes) = message.dkim2_digests(wanted, unshared)?;
+        let digest = |digests: DigestRefs<'_>, hash: Dkim2Hash| {
             digests
                 .get(hash.index())
-                .and_then(Option::as_ref)
-                .map(|digest| digest.as_ref().to_vec())
+                .copied()
+                .flatten()
+                .map(<[u8]>::to_vec)
                 .unwrap_or_default()
         };
 
-        Some(MessageInstance {
+        Ok(Some(MessageInstance {
             m: instances
                 .last()
                 .map(|h| h.header.m)
@@ -884,14 +884,25 @@ impl MessageInstance {
                 .iter()
                 .map(|hash| MessageHash {
                     name: (*hash).into(),
-                    header_hash: digest(&header_hashes, *hash),
-                    body_hash: digest(&body_hashes, *hash),
+                    header_hash: digest(header_hashes, *hash),
+                    body_hash: digest(body_hashes, *hash),
                     group: 0,
                 })
                 .collect(),
             recipe,
-        })
+        }))
     }
+}
+
+fn check_message(
+    message: &AuthenticatedMessage<'_>,
+    instance: &MessageInstance,
+    unshared: Option<&mut UnsharedDigests>,
+) -> crate::Result<()> {
+    let (header, body) = message.dkim2_digests(instance.known_hashes(), unshared)?;
+    instance
+        .check_digests(header, Some(body))
+        .map_err(|failure| Error::Dkim2(failure.into_error()))
 }
 
 struct SignatureInput<'x> {

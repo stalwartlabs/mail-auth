@@ -8,7 +8,8 @@ use super::{ArcError, ArcSealer, ChainValidation, SealedSet, Signature};
 use crate::SystemTime;
 use crate::{
     ArcOutput, AuthenticatedMessage, AuthenticationResults, DkimResult, Error,
-    crypto::{HashAlgorithm, Sha256, SigningKey},
+    crypto::{Sha256, SigningKey},
+    digests::{BodyHashKey, DigestKey},
     dkim::{
         Canonicalization,
         canonicalize::{CanonicalHeaders, FoundHeaders},
@@ -25,8 +26,9 @@ impl<T: SigningKey<Hasher = Sha256>> ArcSealer<T, Ready> {
     /// [`MessageAuthenticator::verify_arc`](crate::MessageAuthenticator::verify_arc)
     /// on the same message: it sets the new instance number (one above the
     /// newest set, or 1 for an empty chain) and the `cv=` tag (`none` for an
-    /// empty chain, `pass` when the chain validated, `fail` otherwise), and
-    /// its sets are covered by the new `ARC-Seal`.
+    /// empty chain, `pass` when the chain validated, `fail` otherwise). The
+    /// new `ARC-Seal` covers the sets of the chain and the new set, or only the
+    /// new set when it carries `cv=fail` (RFC 8617, Section 5.1.2).
     ///
     /// Write the returned [`SealedSet`] in front of the message with
     /// [`HeaderWriter`](crate::headers::HeaderWriter).
@@ -78,39 +80,28 @@ impl<T: SigningKey<Hasher = Sha256>> ArcSealer<T, Ready> {
             if set.signature.l > 0 {
                 set.signature.l = body.len;
             }
-            let ha = HashAlgorithm::from(set.signature.a);
-            set.signature.bh = message
-                .body_hashes
+            let key = BodyHashKey::from(&set.signature);
+            set.signature.bh = body
+                .hashes
                 .iter()
-                .find(|(c, h, l, _)| {
-                    c == &set.signature.cb && h == &ha && (*l == 0 || *l == set.signature.l)
-                })
-                .map(|(_, _, _, bh)| bh.clone())
+                .find(|(k, _)| *k == key || *k == BodyHashKey { limit: 0, ..key })
+                .map(|(_, digest)| digest.as_ref().to_vec())
                 .ok_or(Error::BodyNotAvailable)?;
         } else {
             if set.signature.l > 0 {
-                set.signature.l = message.raw_message.len() as u64 - message.body_offset as u64;
+                set.signature.l = message.raw_body().len() as u64;
             }
-            let ha = HashAlgorithm::from(set.signature.a);
-            set.signature.bh =
-                match message.body_hashes.iter().find(|(c, h, l, _)| {
-                    c == &set.signature.cb && h == &ha && l == &set.signature.l
-                }) {
-                    Some((_, _, _, bh)) => bh.clone(),
-                    None => self
-                        .key
-                        .hash(
-                            set.signature.cb.canonical_body(
-                                message
-                                    .raw_message
-                                    .get(message.body_offset as usize..)
-                                    .unwrap_or_default(),
-                                u64::MAX,
-                            ),
-                        )
-                        .as_ref()
-                        .to_vec(),
-                };
+            let key = BodyHashKey {
+                limit: 0,
+                ..BodyHashKey::from(&set.signature)
+            };
+            set.signature.bh = message.digests.get(DigestKey::Body(key)).map_or_else(
+                || {
+                    let body = key.canonicalization.canonical_body(message.raw_body(), 0);
+                    self.key.hash(body).as_ref().to_vec()
+                },
+                |digest| digest.as_ref().to_vec(),
+            );
         }
 
         let now = SystemTime::now()
@@ -159,7 +150,7 @@ struct SignableChain<'a> {
 
 impl Writable for SignableChain<'_> {
     fn write(self, writer: &mut impl Writer) {
-        if !self.arc_output.set.is_empty() {
+        if self.set.seal.cv == ChainValidation::Pass {
             Canonicalization::Relaxed.canonicalize_headers(
                 self.arc_output.set.iter().flat_map(|set| {
                     [
@@ -217,11 +208,11 @@ impl Signature {
 #[allow(unused)]
 mod test {
     use crate::{
-        AuthenticatedMessage, AuthenticationResults, DkimResult, MessageAuthenticator,
-        arc::ArcSealer,
-        crypto::{Ed25519Key, RsaKey, Sha256, SigningKey},
-        dkim::DkimSigner,
-        dkim::DomainKey,
+        AuthenticatedMessage, AuthenticationResults, DkimResult, Error, MessageAuthenticator,
+        arc::{ArcError, ArcSealer, ChainValidation},
+        crypto::{Ed25519Key, HashAlgorithm, RsaKey, Sha256, SigningKey},
+        digests::BodyHashKey,
+        dkim::{Canonicalization, DkimSigner, DomainKey, verify::Verifier},
         dns::cache::test::DummyCaches,
         headers::HeaderWriter,
         parse::TxtRecordParser,
@@ -317,6 +308,219 @@ mod test {
                 pk_rsa,
             )
             .await;
+        }
+    }
+
+    fn ed25519_key() -> Ed25519Key {
+        let public = base64::LENIENT
+            .decode(ED25519_PUBLIC_KEY.rsplit_once("p=").unwrap().1)
+            .unwrap();
+        let private = base64::LENIENT.decode(ED25519_PRIVATE_KEY).unwrap();
+        Ed25519Key::from_seed_and_public_key(&private, &public).unwrap()
+    }
+
+    fn ed25519_caches() -> DummyCaches {
+        DummyCaches::new().with_txt(
+            "ed._domainkey.scamorza.org.".to_string(),
+            DomainKey::parse(ED25519_PUBLIC_KEY.as_bytes()).unwrap(),
+            Instant::now() + Duration::new(3600, 0),
+        )
+    }
+
+    // A chain that failed before it could be read is not sealed as if there was none.
+    #[tokio::test]
+    async fn unreadable_chain_is_not_sealed() {
+        const MESSAGE: &str = "From: a@manchego.org\r\nTo: b@scamorza.org\r\n\r\nbody\r\n";
+        const SEAL: &str = "ARC-Seal: i=1; a=rsa-sha256; d=a.org; s=s; cv=none; b=dzdV\r\n";
+        const SIGNATURE: &str =
+            "ARC-Message-Signature: i=1; a=rsa-sha256; d=a.org; s=s; h=from; bh=MTIz; b=dzdV\r\n";
+        const RESULTS: &str = "ARC-Authentication-Results: i=1; mx.a.org; spf=pass\r\n";
+        let resolver = MessageAuthenticator::new_system_conf().unwrap();
+        let caches = ed25519_caches();
+        let results = AuthenticationResults::new("scamorza.org");
+        let sealer = ArcSealer::from_key(ed25519_key())
+            .domain("scamorza.org")
+            .selector("ed")
+            .headers(["From", "To"]);
+        let set = [SEAL, SIGNATURE, RESULTS].concat();
+        for (headers, expected) in [
+            (
+                set.repeat(51),
+                DkimResult::Fail(Error::Arc(ArcError::ChainTooLong)),
+            ),
+            (
+                [SIGNATURE, RESULTS].concat(),
+                DkimResult::Fail(Error::Arc(ArcError::BrokenChain)),
+            ),
+            (
+                [
+                    &set,
+                    "ARC-Seal: i=99; a=rsa-sha256; d=a.org; s=s; cv=pass; b=dzdV\r\n",
+                ]
+                .concat(),
+                DkimResult::Neutral(Error::Arc(ArcError::InvalidInstance(99))),
+            ),
+        ] {
+            let raw = headers + MESSAGE;
+            let message = AuthenticatedMessage::parse(raw.as_bytes()).unwrap();
+            let output = resolver.verify_arc(caches.parameters(&message)).await;
+            assert_eq!(output.result(), &expected);
+            assert!(output.chain().is_empty() && !output.can_be_sealed());
+            assert_eq!(
+                sealer.seal(&message, &results, &output).unwrap_err(),
+                Error::Arc(ArcError::InvalidChainValidation)
+            );
+        }
+
+        let message = AuthenticatedMessage::parse(MESSAGE.as_bytes()).unwrap();
+        let output = resolver.verify_arc(caches.parameters(&message)).await;
+        assert!(output.can_be_sealed());
+        let sealed = sealer.seal(&message, &results, &output).unwrap();
+        assert_eq!(
+            (sealed.seal.i, &sealed.seal.cv),
+            (1, &ChainValidation::None)
+        );
+    }
+
+    // Sealing uses a body digest that the message holds, but does not add one.
+    #[tokio::test]
+    async fn seal_reads_but_does_not_store_body_digest() {
+        let resolver = MessageAuthenticator::new_system_conf().unwrap();
+        let caches = ed25519_caches();
+        let results = AuthenticationResults::new("scamorza.org");
+        for body in ["", "one  two \r\n\r\n\r\n"] {
+            let raw = format!("From: a@manchego.org\r\nTo: b@scamorza.org\r\n\r\n{body}");
+            for canonicalization in [Canonicalization::Relaxed, Canonicalization::Simple] {
+                for body_length in [false, true] {
+                    let sealer = ArcSealer::from_key(ed25519_key())
+                        .domain("scamorza.org")
+                        .selector("ed")
+                        .headers(["From", "To"])
+                        .body_canonicalization(canonicalization)
+                        .body_length(body_length);
+                    let message = AuthenticatedMessage::parse(raw.as_bytes()).unwrap();
+                    let output = resolver.verify_arc(caches.parameters(&message)).await;
+                    let sealed = sealer.seal(&message, &results, &output).unwrap();
+                    let expected = HashAlgorithm::Sha256
+                        .hash(canonicalization.canonical_body(body.as_bytes(), 0));
+                    assert_eq!(sealed.signature.bh, expected.as_ref());
+                    assert_eq!(message.digests.len(), 0);
+
+                    let key = BodyHashKey::from(&sealed.signature);
+                    message.body_hash(key).unwrap();
+                    let sealed = sealer.seal(&message, &results, &output).unwrap();
+                    assert_eq!(sealed.signature.bh, expected.as_ref());
+                    assert_eq!(message.digests.len(), 1);
+                }
+            }
+        }
+    }
+
+    // The 50th set is the last one that can be added.
+    #[tokio::test]
+    async fn full_chain_is_not_sealed() {
+        let resolver = MessageAuthenticator::new_system_conf().unwrap();
+        let caches = ed25519_caches();
+        let results = AuthenticationResults::new("scamorza.org");
+        let sealer = ArcSealer::from_key(ed25519_key())
+            .domain("scamorza.org")
+            .selector("ed")
+            .headers(["From", "To"]);
+        let mut raw = "From: a@manchego.org\r\nTo: b@scamorza.org\r\n\r\nbody\r\n".to_string();
+        for sets in 0..=50 {
+            let message = AuthenticatedMessage::parse(raw.as_bytes()).unwrap();
+            let output = resolver.verify_arc(caches.parameters(&message)).await;
+            assert_eq!(output.chain().len(), sets);
+            assert_eq!(output.result() == &DkimResult::Pass, sets > 0);
+            assert_eq!(output.can_be_sealed(), sets < 50);
+            match sealer.seal(&message, &results, &output) {
+                Ok(sealed) => {
+                    assert!(sets < 50);
+                    raw = sealed.to_header() + &raw;
+                }
+                Err(err) => {
+                    assert_eq!(sets, 50);
+                    assert_eq!(err, Error::Arc(ArcError::InvalidChainValidation));
+                }
+            }
+        }
+
+        for (instance, can_be_sealed) in [(49, true), (50, false)] {
+            let raw = format!(
+                "ARC-Seal: i={instance}; a=rsa-sha256; d=a.org; s=s; cv=pass; b=dzdV\r\n\
+                 ARC-Message-Signature: i={instance}; a=rsa-sha256; d=a.org; s=s; h=from; bh=MTIz; b=dzdV\r\n\
+                 ARC-Authentication-Results: i={instance}; mx.a.org; spf=pass\r\n\
+                 From: a@manchego.org\r\n\r\nbody\r\n"
+            );
+            let message = AuthenticatedMessage::parse(raw.as_bytes()).unwrap();
+            let output = resolver.verify_arc(caches.parameters(&message)).await;
+            assert_eq!(
+                output.result(),
+                &DkimResult::Fail(Error::Arc(ArcError::InvalidInstance(1)))
+            );
+            assert_eq!(output.can_be_sealed(), can_be_sealed);
+        }
+    }
+
+    // A seal with cv=fail signs its own set only; one with cv=pass signs the whole chain.
+    #[tokio::test]
+    async fn failed_chain_seal_covers_own_set_only() {
+        let resolver = MessageAuthenticator::new_system_conf().unwrap();
+        let caches = ed25519_caches();
+        let key = DomainKey::parse(ED25519_PUBLIC_KEY.as_bytes()).unwrap();
+        let results = AuthenticationResults::new("scamorza.org");
+        let mut raw = "From: a@manchego.org\r\nTo: b@scamorza.org\r\n\r\nbody\r\n".to_string();
+        for _ in 0..2 {
+            raw = arc_verify_and_seal(
+                &resolver,
+                &caches,
+                &raw,
+                "scamorza.org",
+                "ed",
+                ed25519_key(),
+            )
+            .await;
+        }
+        for (raw, cv) in [
+            (raw.clone(), ChainValidation::Pass),
+            (raw + "changed\r\n", ChainValidation::Fail),
+        ] {
+            let message = AuthenticatedMessage::parse(raw.as_bytes()).unwrap();
+            let output = resolver.verify_arc(caches.parameters(&message)).await;
+            let sealed = ArcSealer::from_key(ed25519_key())
+                .domain("scamorza.org")
+                .selector("ed")
+                .headers(["From", "To"])
+                .seal(&message, &results, &output)
+                .unwrap();
+            assert_eq!((sealed.seal.i, &sealed.seal.cv), (3, &cv));
+
+            let raw = sealed.to_header() + &raw;
+            let message = AuthenticatedMessage::parse(raw.as_bytes()).unwrap();
+            let own_seal = message.arc_seals()[2].value.strip_signature();
+            let verify = |first: usize| {
+                let mut headers = Vec::new();
+                for pos in first..3 {
+                    let results = &message.arc_authentication_results()[pos];
+                    let signature = &message.arc_message_signatures()[pos];
+                    let seal = &message.arc_seals()[pos];
+                    headers.push((results.name, results.value));
+                    headers.push((signature.name, signature.value));
+                    headers.push((seal.name, if pos == 2 { &own_seal } else { seal.value }));
+                }
+                key.verify(
+                    &mut headers.into_iter(),
+                    &message.arc_seals()[2].header,
+                    Canonicalization::Relaxed,
+                )
+                .is_ok()
+            };
+            let failed = cv == ChainValidation::Fail;
+            assert_eq!((verify(0), verify(2)), (!failed, failed));
+
+            let output = resolver.verify_arc(caches.parameters(&message)).await;
+            assert_eq!(output.result() == &DkimResult::Pass, !failed);
+            assert_eq!(output.can_be_sealed(), !failed);
         }
     }
 

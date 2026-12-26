@@ -8,6 +8,7 @@
 
 use super::{Canonicalization, Signature};
 use crate::headers::{HeaderStream, Writable, Writer};
+use std::ops::ControlFlow::{self, Break, Continue};
 
 /// Incremental body hasher for streaming DKIM signing.
 ///
@@ -91,6 +92,8 @@ const CRLF_RUN: [u8; CRLF_RUN_MAX * 2] = {
 const SWAR_ONES: u64 = 0x0101_0101_0101_0101;
 const SWAR_HIGH: u64 = 0x8080_8080_8080_8080;
 const MEMCHR_MIN_LEN: usize = 16;
+const RUN_BLOCK: usize = 32;
+const SHORT_RUN_BREAKS: usize = 3;
 
 #[inline(always)]
 fn write_crlf_run(writer: &mut impl Writer, count: usize) {
@@ -134,34 +137,109 @@ fn find_wsp_or_break(haystack: &[u8]) -> Option<usize> {
         .map(|pos| words.len() * 8 + pos)
 }
 
+#[inline(always)]
+fn simple_break(chunk: &[u8], offset: usize) -> ControlFlow<usize, usize> {
+    let Some(pos) = find_line_break(&chunk[offset..]) else {
+        return Break(chunk.len());
+    };
+    let start = offset + pos;
+    match &chunk[start..] {
+        [b'\r', b'\n', next, ..] if *next != b'\r' && *next != b'\n' => Continue(start + 2),
+        _ => Break(start),
+    }
+}
+
+#[inline(always)]
+fn relaxed_break(chunk: &[u8], offset: usize) -> ControlFlow<usize, usize> {
+    let Some(pos) = find_wsp_or_break(&chunk[offset..]) else {
+        return Break(chunk.len());
+    };
+    let start = offset + pos;
+    match &chunk[start..] {
+        [b' ', next, ..] if start != 0 && *next > b' ' => Continue(start + 2),
+        [b'\r', b'\n', next, ..] if start != 0 && *next > b' ' => Continue(start + 2),
+        [b'\t' | b'\n' | b'\r' | b' ', ..] => Break(start),
+        _ => Continue(start + 1),
+    }
+}
+
+#[inline(always)]
+fn skip_run_blocks(chunk: &[u8], from: usize, ends_run: impl Fn(u8, u8) -> bool) -> usize {
+    let (before, _) = chunk[from - 1..].as_chunks::<RUN_BLOCK>();
+    let (blocks, _) = chunk[from..].as_chunks::<RUN_BLOCK>();
+    let skipped = before
+        .iter()
+        .zip(blocks)
+        .take_while(|(before, block)| {
+            !before
+                .iter()
+                .zip(*block)
+                .fold(false, |ends, (last, ch)| ends | ends_run(*last, *ch))
+        })
+        .count();
+    let offset = from + skipped * RUN_BLOCK;
+
+    match &chunk[from..offset] {
+        [.., b'\r', b'\n'] => offset - 2,
+        [.., last] if *last <= b' ' => offset - 1,
+        _ => offset,
+    }
+}
+
+#[inline(never)]
+fn simple_long_run_end(chunk: &[u8], from: usize) -> usize {
+    let mut offset = skip_run_blocks(chunk, from, |last, ch| {
+        ((last == b'\r') != (ch == b'\n')) | ((last == b'\n') & (ch == b'\r'))
+    });
+
+    loop {
+        match simple_break(chunk, offset) {
+            Continue(next) => offset = next,
+            Break(end) => return end,
+        }
+    }
+}
+
+#[inline(never)]
+fn relaxed_long_run_end(chunk: &[u8], from: usize) -> usize {
+    let mut offset = skip_run_blocks(chunk, from, |last, ch| {
+        (ch == b'\t')
+            | ((last == b'\r') != (ch == b'\n'))
+            | ((last <= b' ') & (ch <= b' ') & (last != b'\r'))
+    });
+
+    loop {
+        match relaxed_break(chunk, offset) {
+            Continue(next) => offset = next,
+            Break(end) => return end,
+        }
+    }
+}
+
 fn simple_run_end(chunk: &[u8]) -> usize {
     let mut offset = 0;
 
-    while let Some(pos) = find_line_break(&chunk[offset..]) {
-        let start = offset + pos;
-        match &chunk[start..] {
-            [b'\r', b'\n', next, ..] if *next != b'\r' && *next != b'\n' => offset = start + 2,
-            _ => return start,
+    for _ in 0..SHORT_RUN_BREAKS {
+        match simple_break(chunk, offset) {
+            Continue(next) => offset = next,
+            Break(end) => return end,
         }
     }
 
-    chunk.len()
+    simple_long_run_end(chunk, offset)
 }
 
 fn relaxed_run_end(chunk: &[u8]) -> usize {
     let mut offset = 0;
 
-    while let Some(pos) = find_wsp_or_break(&chunk[offset..]) {
-        let start = offset + pos;
-        match &chunk[start..] {
-            [b' ', next, ..] if start != 0 && *next > b' ' => offset = start + 2,
-            [b'\r', b'\n', next, ..] if start != 0 && *next > b' ' => offset = start + 2,
-            [b'\t' | b'\n' | b'\r' | b' ', ..] => return start,
-            _ => offset = start + 1,
+    for _ in 0..SHORT_RUN_BREAKS {
+        match relaxed_break(chunk, offset) {
+            Continue(next) => offset = next,
+            Break(end) => return end,
         }
     }
 
-    chunk.len()
+    relaxed_long_run_end(chunk, offset)
 }
 
 struct CanonicalState {
@@ -546,13 +624,120 @@ impl FoundHeaders {
 
 #[cfg(test)]
 mod test {
-    use super::{BodyHasher, CanonicalBody, CanonicalHeaders};
+    use super::{
+        BodyHasher, CanonicalBody, CanonicalHeaders, RUN_BLOCK, relaxed_run_end, simple_run_end,
+    };
     use crate::{
         crypto::{HashContext, HashImpl, Sha256},
         dkim::Canonicalization,
         headers::{HeaderIterator, Writable, Writer},
     };
     use encodify::base64;
+
+    fn reference_run_end(chunk: &[u8], canonicalization: Canonicalization) -> usize {
+        let relaxed = canonicalization == Canonicalization::Relaxed;
+        let continues = |pos: usize| {
+            chunk.get(pos).is_some_and(|next| match canonicalization {
+                Canonicalization::Relaxed => *next > b' ',
+                Canonicalization::Simple => !matches!(next, b'\r' | b'\n'),
+            })
+        };
+        let mut pos = 0;
+        while let Some(ch) = chunk.get(pos) {
+            pos += match ch {
+                b'\r'
+                    if !(relaxed && pos == 0)
+                        && chunk.get(pos + 1) == Some(&b'\n')
+                        && continues(pos + 2) =>
+                {
+                    2
+                }
+                b' ' if relaxed && pos != 0 && continues(pos + 1) => 1,
+                b'\r' | b'\n' => return pos,
+                b' ' | b'\t' if relaxed => return pos,
+                _ => 1,
+            };
+        }
+        chunk.len()
+    }
+
+    fn assert_run_ends(chunk: &[u8]) {
+        assert_eq!(
+            simple_run_end(chunk),
+            reference_run_end(chunk, Canonicalization::Simple),
+            "{chunk:?}"
+        );
+        assert_eq!(
+            relaxed_run_end(chunk),
+            reference_run_end(chunk, Canonicalization::Relaxed),
+            "{chunk:?}"
+        );
+    }
+
+    // Every kind of break ends a run at the same byte wherever it falls in a block.
+    #[test]
+    fn run_end_at_every_position() {
+        const BREAKS: [&[u8]; 16] = [
+            b" ",
+            b"\t",
+            b"\r",
+            b"\n",
+            b"\r\n",
+            b"\n\r",
+            b"\r\r\n",
+            b"\r\n\n",
+            b"\r\n\r\n",
+            b"  ",
+            b" \r\n",
+            b"\r\n ",
+            b"\r\n\t",
+            b"\x01 ",
+            b" \x01",
+            b"\r\n\x00",
+        ];
+        const HEADS: [&[u8]; 3] = [b"a b c d ", b"a\r\nb\r\nc\r\nd\r\n", b"a b c d"];
+        for head in HEADS {
+            for len in 0..RUN_BLOCK * 3 {
+                for first in BREAKS {
+                    for gap in 0..=RUN_BLOCK {
+                        let mut chunk = head.to_vec();
+                        chunk.resize(head.len() + len, b'x');
+                        chunk.extend_from_slice(first);
+                        assert_run_ends(&chunk);
+                        chunk.resize(chunk.len() + gap, b'y');
+                        chunk.extend_from_slice(b"\r\n");
+                        assert_run_ends(&chunk);
+                        chunk.extend_from_slice(&[b'z'; RUN_BLOCK * 2]);
+                        assert_run_ends(&chunk);
+                    }
+                }
+            }
+        }
+    }
+
+    // Random mixes of text and breaks end their runs where the reference does.
+    #[test]
+    fn run_end_matches_reference() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut chunk = Vec::new();
+        for round in 0..200_000u64 {
+            chunk.clear();
+            let spread = 9 + round % 89;
+            for _ in 0..round % 131 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                match state % spread {
+                    0 => chunk.push(b' '),
+                    1 | 2 => chunk.extend_from_slice(b"\r\n"),
+                    3 => chunk.push(b"\t\r\n\0\x0b\x7f \xff"[(state >> 40) as usize % 8]),
+                    4 => chunk.extend_from_slice(b"a b"),
+                    _ => chunk.push(b'a' + (state >> 50) as u8 % 26),
+                }
+            }
+            assert_run_ends(&chunk);
+        }
+    }
 
     #[test]
     #[allow(clippy::needless_collect)]

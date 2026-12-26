@@ -11,26 +11,29 @@
 use super::{
     ChainBinding, ChainLink, Dkim2Error, Dkim2Hash, Dkim2Output, Dkim2Signed, MessageHash,
     MessageInstance, Signature, SignatureValue, Verification,
-    recipe::{BodyRecipe, apply_body_recipe, headers_len},
+    recipe::{BodyRecipe, HeaderRecipe, revision::RevisionBody},
     sign::Envelope,
 };
 use crate::dns::DnsCache;
 use crate::{
-    AuthenticatedMessage, Dkim2Result, DnsError, Error, MessageAuthenticator, Parameters,
+    AuthenticatedMessage, Dkim2Result, DnsError, Error, Instant, MessageAuthenticator, Parameters,
     ResolverCache, TxtRecord,
     crypto::{Algorithm, CryptoError},
     dkim::{DkimError, DomainKey},
     dkim2::{DomainPolicy, Flag, parse::is_domain},
     dkim2::{
-        canonicalize::{CanonicalizedHeaderWriter, Digests, body_digests, header_digests},
+        canonicalize::{
+            CanonicalizedHeaderWriter, DigestRefs, Digests, SignedHeaders, digests, header_digests,
+        },
         sign::now,
     },
     dns::to_a_label,
-    headers::{Header, HeaderIterator, Writer},
+    headers::{Header, Writer},
 };
 use mail_parser::{Address, HeaderForm};
+use memchr::memchr3;
 use outcome::{Failure, Tally};
-use std::borrow::Cow;
+use std::{borrow::Cow, slice::Iter, time::Duration};
 
 pub(crate) mod outcome;
 
@@ -59,8 +62,18 @@ impl MessageAuthenticator {
     /// `From` header field, current or recreated, is Authentic (§11 and
     /// §14.8). Signatures and hashes are combined over their `,` and `|`
     /// groups: a group passes when all its entries pass, and the tag passes
-    /// when any group does. It stops once the result is known. Domains are
-    /// compared as A-labels (§18).
+    /// when any group does. It stops once the result is known: hashes are
+    /// not computed when a signature fails or a public key cannot be
+    /// fetched. Domains are compared as A-labels (§18).
+    ///
+    /// No lookup is started once 20 seconds, or the time set with
+    /// [`with_max_dkim2_lookup_time`](Self::with_max_dkim2_lookup_time),
+    /// have passed; keys and policies not fetched by then count as temporary
+    /// DNS errors.
+    ///
+    /// The earlier bodies recreated for one message may have 256 MiB in
+    /// total, or the limit set with
+    /// [`with_max_dkim2_recreated_body`](Self::with_max_dkim2_recreated_body).
     ///
     /// For each `s=` entry it evaluates it performs one DNS TXT lookup for
     /// the public key at `<selector>._domainkey.<d>`, served from the cache
@@ -83,7 +96,9 @@ impl MessageAuthenticator {
     /// - [`Dkim2Result::PermError`]: a DKIM2 header field is malformed,
     ///   incomplete, missing or duplicated, the numbering has a gap, the first
     ///   signature has the `exploded` flag, the chain is longer than 50 hops,
-    ///   a null body recipe prevents checking earlier body hashes, a signature
+    ///   a null body recipe prevents checking earlier body hashes, the
+    ///   recreated bodies exceed their limit
+    ///   ([`Dkim2Error::BodyNotAvailable`]), a signature
     ///   or hash algorithm is not implemented, a public key is missing,
     ///   malformed, too short, duplicated, revoked or of the wrong type and no
     ///   group passed, or the `From` domain has more than one Domain Policy
@@ -193,8 +208,9 @@ impl MessageAuthenticator {
         cache_txt: Option<&impl ResolverCache<Box<str>, TxtRecord>>,
     ) -> crate::Result<DomainPolicy> {
         let domain = to_a_label(domain.strip_suffix('.').unwrap_or(domain));
+        let policy_name = ["_domainkey.", &domain, "."].concat();
         match self
-            .txt_lookup::<DomainPolicy>(format!("_domainkey.{domain}."), cache_txt)
+            .txt_lookup::<DomainPolicy>(policy_name, cache_txt)
             .await
         {
             Ok(policy) => Ok(*policy),
@@ -365,26 +381,17 @@ impl MessageAuthenticator {
             Verification::Full => signatures,
             Verification::Provisional => signatures.get(previous.len()..).unwrap_or_default(),
         };
-        let mut policies = Vec::new();
-        match verification {
-            Verification::Full => {
-                check_instances(message, signatures, instances, body_present, &mut policies)
-            }
-            Verification::Provisional => instances.last().map_or(Ok(()), |header| {
-                StateHashes::for_message(message).check(
-                    &header.header,
-                    &message.headers,
-                    body_present.then(|| message.raw_body()),
-                )
-            }),
-        }
-        .map_err(Dkim2Result::from)?;
-
+        let lookups = LookupTime {
+            started: Instant::now(),
+            limit: self.max_dkim2_lookup_time,
+        };
         let mut input = Vec::with_capacity(256 * (instances.len() + signatures.len()));
         let mut temp_error = None;
         for sig_header in checked {
             match self
-                .check_signature(sig_header, signatures, instances, cache_txt, &mut input)
+                .check_signature(
+                    sig_header, signatures, instances, cache_txt, &lookups, &mut input,
+                )
                 .await
             {
                 Ok(()) => {}
@@ -394,8 +401,35 @@ impl MessageAuthenticator {
                 Err(failure) => return Err(failure.into()),
             }
         }
+        if let Some(error) = temp_error {
+            return Err(Failure::TempError(error).into());
+        }
+        drop(input);
+
+        let mut policies = Vec::new();
+        match verification {
+            Verification::Full => check_instances(
+                message,
+                signatures,
+                instances,
+                body_present,
+                self.max_dkim2_recreated_body,
+                &mut policies,
+            ),
+            Verification::Provisional => instances.last().map_or(Ok(()), |header| {
+                Revision::new(message, body_present).check(&header.header)
+            }),
+        }
+        .map_err(Dkim2Result::from)?;
+
+        let mut temp_error = None;
         for check in &policies {
-            match self.check_domain_policy(check, cache_txt).await {
+            let result = if lookups.is_over() {
+                Err(Failure::TempError(check.fetch_error()))
+            } else {
+                self.check_domain_policy(check, cache_txt).await
+            };
+            match result {
                 Ok(()) => {}
                 Err(Failure::TempError(error)) => {
                     temp_error.get_or_insert(error);
@@ -426,9 +460,7 @@ impl MessageAuthenticator {
                     Dkim2Error::PolicyMultiple { i, domain }
                 })))
             }
-            Err(_) => Err(Failure::TempError(policy_error(|i, domain| {
-                Dkim2Error::PolicyFetch { i, domain }
-            }))),
+            Err(_) => Err(Failure::TempError(check.fetch_error())),
         }
     }
 
@@ -438,6 +470,7 @@ impl MessageAuthenticator {
         signatures: &[Header<'_, Signature>],
         instances: &[Header<'_, MessageInstance>],
         cache_txt: Option<&TXT>,
+        lookups: &LookupTime,
         input: &mut Vec<u8>,
     ) -> Result<(), Failure>
     where
@@ -468,7 +501,7 @@ impl MessageAuthenticator {
             let mut entries = Tally::default();
             for value in group {
                 entries.record(
-                    self.check_signature_value(signature, value, input, cache_txt)
+                    self.check_signature_value(signature, value, input, cache_txt, lookups)
                         .await,
                 );
                 if entries.failed() {
@@ -489,6 +522,7 @@ impl MessageAuthenticator {
         value: &SignatureValue,
         input: &[u8],
         cache_txt: Option<&TXT>,
+        lookups: &LookupTime,
     ) -> Result<(), Failure>
     where
         TXT: ResolverCache<Box<str>, TxtRecord>,
@@ -501,13 +535,13 @@ impl MessageAuthenticator {
                 Dkim2Error::UnknownAlgorithm { i, selector }
             })));
         };
-        let key = match self
-            .txt_lookup::<DomainKey>(
-                format!("{}._domainkey.{}.", value.selector, signature.d),
-                cache_txt,
-            )
-            .await
-        {
+        if lookups.is_over() {
+            return Err(Failure::TempError(key_error(|i, selector| {
+                Dkim2Error::PublicKeyFetch { i, selector }
+            })));
+        }
+        let key_name = [value.selector.as_str(), "._domainkey.", &signature.d, "."].concat();
+        let key = match self.txt_lookup::<DomainKey>(key_name, cache_txt).await {
             Ok(key) => key,
             Err(Error::Dns(DnsError::Resolver(_))) => {
                 return Err(Failure::TempError(key_error(|i, selector| {
@@ -711,64 +745,21 @@ pub(crate) fn check_custody(previous: &Signature, current: &Signature) -> Result
     }
 }
 
-#[derive(Default)]
-pub(crate) struct StateHashes {
-    header: Digests,
-    body: Digests,
-}
-
-impl StateHashes {
-    /// The starting hashes for `message`: empty, or the body digests of a
-    /// streamed message.
-    pub(crate) fn for_message(message: &AuthenticatedMessage<'_>) -> Self {
-        match message.streamed_body.as_deref() {
-            Some(body) => Self::with_body(body.dkim2.clone()),
-            None => Self::default(),
-        }
+impl MessageInstance {
+    pub(crate) fn known_hashes(&self) -> [bool; Dkim2Hash::COUNT] {
+        Dkim2Hash::wanted(self.hashes.iter().filter_map(|hash| hash.name.known()))
     }
 
-    pub(crate) fn with_body(body: Digests) -> Self {
-        StateHashes {
-            header: Default::default(),
-            body,
-        }
-    }
-
-    pub(crate) fn check(
-        &mut self,
-        instance: &MessageInstance,
-        headers: &[(&[u8], &[u8])],
-        body: Option<&[u8]>,
+    pub(crate) fn check_digests(
+        &self,
+        header: DigestRefs<'_>,
+        body: Option<DigestRefs<'_>>,
     ) -> Result<(), Failure> {
-        let mut header_wanted = [false; Dkim2Hash::COUNT];
-        let mut body_wanted = [false; Dkim2Hash::COUNT];
-        for algorithm in instance.hashes.iter().filter_map(|hash| hash.name.known()) {
-            let index = algorithm.index();
-            for (wanted, cached) in [
-                (&mut header_wanted, &self.header),
-                (&mut body_wanted, &self.body),
-            ] {
-                if let (Some(wanted), Some(None)) = (wanted.get_mut(index), cached.get(index)) {
-                    *wanted = true;
-                }
-            }
-        }
-        if body.is_none() {
-            body_wanted = [false; Dkim2Hash::COUNT];
-        }
-        fill(
-            &mut self.header,
-            header_digests(headers.iter().copied(), header_wanted),
-        );
-        if let Some(body) = body.filter(|_| body_wanted.contains(&true)) {
-            fill(&mut self.body, body_digests(body, body_wanted));
-        }
-
         let mut groups = Tally::default();
-        for group in instance.hashes.chunk_by(|a, b| a.group == b.group) {
+        for group in self.hashes.chunk_by(|a, b| a.group == b.group) {
             let mut entries = Tally::default();
             for hash in group {
-                entries.record(self.check_hash(instance.m, hash, body.is_some()));
+                entries.record(hash.check(self.m, header, body));
                 if entries.failed() {
                     break;
                 }
@@ -778,45 +769,104 @@ impl StateHashes {
                 return Ok(());
             }
         }
-        groups.any(Dkim2Error::NoHashGroupPassed(instance.m))
+        groups.any(Dkim2Error::NoHashGroupPassed(self.m))
     }
+}
 
-    fn check_hash(&self, m: u32, hash: &MessageHash, body_present: bool) -> Result<(), Failure> {
-        let Some(algorithm) = hash.name.known() else {
+impl MessageHash {
+    fn check(
+        &self,
+        m: u32,
+        header: DigestRefs<'_>,
+        body: Option<DigestRefs<'_>>,
+    ) -> Result<(), Failure> {
+        let Some(hash) = self.name.known() else {
             return Err(Failure::PermError(Dkim2Error::UnknownHash {
                 m,
-                name: hash.name.as_str().into(),
+                name: self.name.as_str().into(),
             }));
         };
-        let index = algorithm.index();
-        let matches = |digests: &Digests, expected: &[u8]| {
-            digests
-                .get(index)
-                .and_then(Option::as_ref)
-                .is_some_and(|computed| computed.as_ref() == expected)
+        let matches = |digests: DigestRefs<'_>, expected: &[u8]| {
+            digests.get(hash.index()).copied().flatten() == Some(expected)
         };
-        if !matches(&self.header, &hash.header_hash) {
-            Err(Failure::Fail(Dkim2Error::HeaderHashMismatch {
-                m,
-                hash: algorithm,
-            }))
-        } else if body_present && !matches(&self.body, &hash.body_hash) {
-            Err(Failure::Fail(Dkim2Error::BodyHashMismatch {
-                m,
-                hash: algorithm,
-            }))
+        if !matches(header, &self.header_hash) {
+            Err(Failure::Fail(Dkim2Error::HeaderHashMismatch { m, hash }))
+        } else if body.is_some_and(|body| !matches(body, &self.body_hash)) {
+            Err(Failure::Fail(Dkim2Error::BodyHashMismatch { m, hash }))
         } else {
             Ok(())
         }
     }
 }
 
-fn fill(cache: &mut Digests, computed: Digests) {
-    for (slot, digest) in cache.iter_mut().zip(computed) {
+struct Revision<'x> {
+    message: &'x AuthenticatedMessage<'x>,
+    headers: SignedHeaders<'x>,
+    header_digests: Digests,
+    body: Option<RevisionBody<'x>>,
+    body_digests: Digests,
+}
+
+impl<'x> Revision<'x> {
+    fn new(message: &'x AuthenticatedMessage<'x>, body_present: bool) -> Self {
+        Revision {
+            message,
+            headers: SignedHeaders::new(&message.headers),
+            header_digests: Default::default(),
+            body: body_present.then(|| RevisionBody::Received(message.raw_body())),
+            body_digests: Default::default(),
+        }
+    }
+
+    fn check(&mut self, instance: &MessageInstance) -> Result<(), Failure> {
+        let wanted = instance.known_hashes();
+        let body = match &self.body {
+            Some(RevisionBody::Received(_)) => Some(
+                self.message
+                    .dkim2_body_digests(wanted, None)
+                    .map_err(|_| Failure::TempError(Dkim2Error::BodyNotAvailable(instance.m)))?,
+            ),
+            Some(body) => Some(unshared_digests(
+                &mut self.body_digests,
+                wanted,
+                |missing| digests(body, missing),
+            )),
+            None => None,
+        };
+        let header = unshared_digests(&mut self.header_digests, wanted, |missing| {
+            header_digests(&self.headers, missing)
+        });
+        instance.check_digests(header, body)
+    }
+
+    fn set_body(&mut self, body: Option<RevisionBody<'x>>) {
+        self.body = body;
+        self.body_digests = Default::default();
+    }
+
+    fn apply_headers(&mut self, recipes: &'x [HeaderRecipe]) -> &SignedHeaders<'x> {
+        self.headers.apply(recipes);
+        self.header_digests = Default::default();
+        &self.headers
+    }
+}
+
+fn unshared_digests(
+    cache: &mut Digests,
+    mut wanted: [bool; Dkim2Hash::COUNT],
+    compute: impl FnOnce([bool; Dkim2Hash::COUNT]) -> Digests,
+) -> DigestRefs<'_> {
+    for (wanted, cached) in wanted.iter_mut().zip(&*cache) {
+        *wanted &= cached.is_none();
+    }
+    for (slot, digest) in cache.iter_mut().zip(compute(wanted)) {
         if digest.is_some() {
             *slot = digest;
         }
     }
+    cache
+        .each_ref()
+        .map(|digest| digest.as_ref().map(AsRef::as_ref))
 }
 
 fn check_instances(
@@ -824,22 +874,20 @@ fn check_instances(
     signatures: &[Header<'_, Signature>],
     instances: &[Header<'_, MessageInstance>],
     body_present: bool,
+    max_recreated: u64,
     policies: &mut Vec<PolicyCheck>,
 ) -> Result<(), Failure> {
-    let mut hashes = StateHashes::for_message(message);
-    let mut header_buffer;
-    let mut body_buffer;
-    let mut headers: Cow<'_, [(&[u8], &[u8])]> = Cow::Borrowed(&message.headers);
-    let mut body = body_present.then(|| message.raw_body());
+    let mut revision = Revision::new(message, body_present);
     let mut from = FromDomain::parse(&message.headers);
     let mut null_body_recipe = None;
+    let mut recreated = 0u64;
 
     for header in instances.iter().rev() {
         let instance = &header.header;
         if let Some(m) = null_body_recipe {
             return Err(Failure::PermError(Dkim2Error::NullBodyRecipe(m)));
         }
-        hashes.check(instance, &headers, body)?;
+        revision.check(instance)?;
 
         let Some(recipe) = instance.recipe.as_ref().filter(|_| instance.m > 1) else {
             continue;
@@ -859,33 +907,30 @@ fn check_instances(
             from.check(signature, policies).map_err(Failure::Fail)?;
         }
 
-        match (&recipe.body, body) {
+        match (&recipe.body, &revision.body) {
             (BodyRecipe::Steps(_), Some(_)) if message.is_streamed() => {
                 return Err(Failure::TempError(Dkim2Error::BodyNotAvailable(instance.m)));
             }
             (BodyRecipe::Steps(steps), Some(current)) => {
-                let mut previous = Vec::with_capacity(current.len());
-                apply_body_recipe(current, steps, &mut previous);
-                body_buffer = previous;
-                body = Some(&body_buffer);
-                hashes.body = Default::default();
+                let previous = current.apply(steps);
+                recreated = recreated.saturating_add(previous.len() as u64);
+                if recreated > max_recreated {
+                    return Err(Failure::PermError(Dkim2Error::BodyNotAvailable(instance.m)));
+                }
+                revision.set_body(Some(previous));
             }
             (BodyRecipe::Unreconstructable, Some(_)) => {
                 null_body_recipe = Some(instance.m);
-                body = None;
+                revision.set_body(None);
             }
             (BodyRecipe::Unreconstructable, None) => {}
             (BodyRecipe::None, _) | (BodyRecipe::Steps(_), None) => {}
         }
 
         if !recipe.headers.is_empty() {
-            let mut previous = Vec::with_capacity(headers_len(&headers));
-            recipe.apply_headers(&headers, &mut previous);
-            header_buffer = previous;
-            headers = Cow::Owned(HeaderIterator::new(&header_buffer).collect());
-            hashes.header = Default::default();
+            let headers = revision.apply_headers(&recipe.headers);
             if replaces_from {
-                from = FromDomain::parse(&headers);
+                from = FromDomain::parse_recreated(headers);
             }
         }
     }
@@ -900,6 +945,27 @@ pub(crate) struct PolicyCheck {
     domain: Box<str>,
 }
 
+impl PolicyCheck {
+    fn fetch_error(&self) -> Dkim2Error {
+        Dkim2Error::PolicyFetch {
+            i: self.i,
+            domain: self.domain.clone(),
+        }
+    }
+}
+
+struct LookupTime {
+    started: Instant,
+    limit: Duration,
+}
+
+impl LookupTime {
+    fn is_over(&self) -> bool {
+        self.started.elapsed() >= self.limit
+    }
+}
+
+#[cfg_attr(any(test, feature = "test", fuzzing), derive(Debug, PartialEq))]
 pub(crate) enum FromDomain {
     Domain(String),
     MultipleAddresses,
@@ -953,6 +1019,19 @@ impl FromDomain {
             FromDomain::Domain(domain.into_owned())
         } else {
             FromDomain::Invalid
+        }
+    }
+
+    pub(crate) fn parse_recreated(headers: &SignedHeaders<'_>) -> Self {
+        let mut from = headers
+            .fields
+            .iter()
+            .filter(|(name, _)| name.trim_ascii().eq_ignore_ascii_case(b"from"));
+        match (from.next(), from.next()) {
+            (Some((name, value)), None) => {
+                FromDomain::parse(&[(name, &[b" ", *value, b"\r\n"].concat())])
+            }
+            _ => FromDomain::Invalid,
         }
     }
 
@@ -1062,37 +1141,124 @@ pub(crate) fn relaxed_domain_match(parameter1: &str, parameter2: &str) -> bool {
 
 /// Writes the canonicalized `DKIM2-Signature` value with the base64
 /// signature values of the `s=` tag removed (§12.8).
-fn strip_and_canonicalize_signature(signature: &[u8], out: &mut Vec<u8>) {
+pub(crate) fn strip_and_canonicalize_signature(signature: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(b"dkim2-signature:");
-    for (pos, spec) in signature.split(|&ch| ch == b';').enumerate() {
-        if pos > 0 {
-            out.push(b';');
-        }
-        let is_signature_tag = spec
-            .split(|&ch| ch == b'=')
-            .next()
-            .is_some_and(|name| name.trim_ascii() == b"s")
-            && spec.contains(&b'=');
-        if !is_signature_tag {
-            out.extend(spec.iter().filter(|ch| !ch.is_ascii_whitespace()));
+    let mut bytes = signature.iter();
+    let mut name = TagName::Empty;
+    while let Some(&ch) = bytes.next() {
+        if ch.is_ascii_whitespace() {
             continue;
         }
-        let mut colons = 0;
-        for &ch in spec.iter().filter(|ch| !ch.is_ascii_whitespace()) {
-            if matches!(ch, b',' | b'|') {
-                colons = 0;
-                out.push(ch);
-            } else if colons < 2 {
-                out.push(ch);
-                colons += usize::from(ch == b':');
+        out.push(ch);
+        name = match (ch, name) {
+            (b';', _) => TagName::Empty,
+            (b'=', TagName::Signature) => {
+                bytes = strip_signature_values(bytes, out);
+                TagName::Empty
             }
-        }
+            (b'=', _) => {
+                bytes = copy_tag_value(bytes, out);
+                TagName::Empty
+            }
+            (b's', TagName::Empty) => TagName::Signature,
+            _ => TagName::Other,
+        };
     }
     out.extend_from_slice(b"\r\n");
 }
 
+#[derive(Clone, Copy)]
+enum TagName {
+    Empty,
+    Signature,
+    Other,
+}
+
+#[inline(always)]
+fn copy_tag_value<'x>(mut bytes: Iter<'x, u8>, out: &mut Vec<u8>) -> Iter<'x, u8> {
+    for &ch in bytes.by_ref().filter(|ch| !ch.is_ascii_whitespace()) {
+        out.push(ch);
+        if ch == b';' {
+            break;
+        }
+    }
+    bytes
+}
+
+#[inline(always)]
+fn strip_signature_values<'x>(mut bytes: Iter<'x, u8>, out: &mut Vec<u8>) -> Iter<'x, u8> {
+    let mut colons = 0;
+    while let Some(&ch) = bytes.next() {
+        if ch.is_ascii_whitespace() {
+            continue;
+        }
+        out.push(ch);
+        match ch {
+            b';' => break,
+            b',' | b'|' => colons = 0,
+            b':' => {
+                colons += 1;
+                if colons == 2 {
+                    bytes = skip_signature_data(bytes.as_slice()).iter();
+                }
+            }
+            _ => (),
+        }
+    }
+    bytes
+}
+
+#[inline(always)]
+fn skip_signature_data(value: &[u8]) -> &[u8] {
+    const NEAR: usize = 16;
+    let is_separator = |ch: &u8| matches!(ch, b',' | b'|' | b';');
+    if value.first().is_some_and(is_separator) {
+        return value;
+    }
+    value
+        .iter()
+        .take(NEAR)
+        .position(is_separator)
+        .or_else(|| memchr3(b',', b'|', b';', value.get(NEAR..)?).map(|far| NEAR + far))
+        .and_then(|end| value.get(end..))
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod canonicalize_test {
+    use crate::testing::assert_signature_stripped;
+
+    // Every short value, and pseudo-random long ones, against a byte-by-byte reference.
+    #[test]
+    fn strip_signature_matches_reference() {
+        const ALPHABET: &[u8; 8] = b"s=:,|; a";
+        let mut value = Vec::with_capacity(256);
+        for len in 0..=6 {
+            for mut index in 0..ALPHABET.len().pow(len) {
+                value.clear();
+                for _ in 0..len {
+                    value.push(ALPHABET[index % ALPHABET.len()]);
+                    index /= ALPHABET.len();
+                }
+                assert_signature_stripped(&value);
+            }
+        }
+
+        const LONG: &[u8; 32] = b"abcdefABCDEF0123+/=; s=:,|:\t\r\n\x0b\x0c";
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for round in 0..20_000 {
+            value.clear();
+            value.extend_from_slice(b"i=1; s=");
+            for _ in 0..round % 240 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                value.push(LONG[(state >> 59) as usize]);
+            }
+            assert_signature_stripped(&value);
+        }
+    }
+
     #[test]
     fn strip_and_canonicalize_signature() {
         for (value, expected) in [

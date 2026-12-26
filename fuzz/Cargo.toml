@@ -30,3 +30,9 @@ name = "canonicalize"
 path = "fuzz_targets/canonicalize.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "dkim2"
+path = "fuzz_targets/dkim2.rs"
+test = false
+doc = false

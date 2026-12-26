@@ -96,9 +96,7 @@ pub trait SigningKey {
 
     /// Hashes the bytes written by `data` with [`Self::Hasher`].
     fn hash(&self, data: impl Writable) -> HashOutput {
-        let mut hasher = <Self::Hasher as HashImpl>::hasher();
-        data.write(&mut hasher);
-        hasher.complete()
+        <Self::Hasher as HashImpl>::digest(data)
     }
 
     /// Returns the signature algorithm written to the `a=` tag.
@@ -274,6 +272,83 @@ pub trait HashImpl {
     }
 }
 
+const HASH_BUFFER_LEN: usize = 512;
+
+struct HashBuffer<'a, W: Writer> {
+    writer: &'a mut W,
+    pending: [u8; HASH_BUFFER_LEN],
+    len: usize,
+}
+
+impl<W: Writer> HashBuffer<'_, W> {
+    fn flush(&mut self) {
+        if self.len != 0 {
+            self.writer.write(&self.pending[..self.len]);
+            self.len = 0;
+        }
+    }
+
+    fn write_over(&mut self, buf: &[u8]) {
+        self.flush();
+        match self.pending.get_mut(..buf.len()) {
+            Some(free) if buf.len() < HASH_BUFFER_LEN / 2 => {
+                free.copy_from_slice(buf);
+                self.len = buf.len();
+            }
+            _ => self.writer.write(buf),
+        }
+    }
+}
+
+impl<W: Writer> Writer for HashBuffer<'_, W> {
+    #[inline(always)]
+    fn write(&mut self, buf: &[u8]) {
+        match self.pending.get_mut(self.len..self.len + buf.len()) {
+            Some(free) => {
+                free.copy_from_slice(buf);
+                self.len += buf.len();
+            }
+            None => self.write_over(buf),
+        }
+    }
+}
+
+const IS_HASH_BUFFERED: bool = cfg!(any(feature = "aws-lc-rs", not(target_arch = "aarch64")));
+
+pub(crate) fn write_buffered<W: Writer>(data: impl Writable, writer: &mut W) {
+    if IS_HASH_BUFFERED {
+        let mut buffer = HashBuffer {
+            writer,
+            pending: [0; HASH_BUFFER_LEN],
+            len: 0,
+        };
+        data.write(&mut buffer);
+        buffer.flush();
+    } else {
+        data.write(writer);
+    }
+}
+
+#[cfg(any(feature = "aws-lc-rs", feature = "rust-crypto"))]
+fn buffered_digest<C: HashContext>(mut context: C, data: impl Writable) -> HashOutput {
+    write_buffered(data, &mut context);
+    context.complete()
+}
+
+#[cfg(any(feature = "aws-lc-rs", feature = "rust-crypto"))]
+struct HeaderInput<'h, 'a> {
+    headers: &'h mut dyn Iterator<Item = (&'a [u8], &'a [u8])>,
+    canonicalization: Canonicalization,
+}
+
+#[cfg(any(feature = "aws-lc-rs", feature = "rust-crypto"))]
+impl Writable for HeaderInput<'_, '_> {
+    fn write(self, writer: &mut impl Writer) {
+        self.canonicalization
+            .canonicalize_headers(self.headers, writer);
+    }
+}
+
 /// The SHA-1 hash function, used by the `rsa-sha1` algorithm (RFC 6376
 /// Section 3.3.1), which RFC 8301 forbids, and by the RFC 6541 `atpsh=sha1`
 /// query name hash.
@@ -311,7 +386,7 @@ impl HashAlgorithm {
             Self::Sha256 => &aws_lc_rs::digest::SHA256,
             Self::Sha512 => &aws_lc_rs::digest::SHA512,
         });
-        data.write(&mut hasher);
+        write_buffered(data, &mut hasher);
         HashOutput::Digest(hasher.finish())
     }
 }
@@ -466,5 +541,110 @@ impl Algorithm {
 
     pub(crate) fn is_dkim1(&self) -> bool {
         !matches!(self, Algorithm::MlDsa44)
+    }
+}
+
+#[cfg(all(test, any(feature = "aws-lc-rs", feature = "rust-crypto")))]
+mod test {
+    use super::{
+        Algorithm, HASH_BUFFER_LEN, HashAlgorithm, HashImpl, Sha1, Sha256, Sha512,
+        VerifyingKeyType, write_buffered,
+    };
+    use crate::{
+        dkim::Canonicalization,
+        headers::{Writable, Writer},
+    };
+    use encodify::base64;
+
+    struct Pieces<'a> {
+        data: &'a [u8],
+        lens: &'a [usize],
+    }
+
+    impl Writable for Pieces<'_> {
+        fn write(self, writer: &mut impl Writer) {
+            let mut rest = self.data;
+            for len in self.lens.iter().cycle() {
+                let (piece, tail) = rest.split_at((*len).min(rest.len()));
+                writer.write(piece);
+                rest = tail;
+                if rest.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Buffered writes of any size reach the hash complete and in order.
+    #[test]
+    fn buffered_hash_matches_single_write() {
+        const HALF: usize = HASH_BUFFER_LEN / 2;
+        const LENS: &[&[usize]] = &[
+            &[1],
+            &[0, 3, 7],
+            &[63, 64, 65],
+            &[1, HALF - 1],
+            &[HALF],
+            &[HALF, HALF, 1],
+            &[HALF + 1, 2],
+            &[HASH_BUFFER_LEN - 1, 1, 1],
+            &[HASH_BUFFER_LEN],
+            &[1, HASH_BUFFER_LEN],
+            &[HASH_BUFFER_LEN - 1, HASH_BUFFER_LEN + 1],
+            &[5, HASH_BUFFER_LEN * 3, 1],
+        ];
+        let data: Vec<u8> = (0..HASH_BUFFER_LEN * 5 + 3)
+            .map(|pos| (pos % 251) as u8)
+            .collect();
+        for len in [0, 1, HALF, HASH_BUFFER_LEN, HASH_BUFFER_LEN + 1, data.len()] {
+            let data = &data[..len];
+            for &lens in LENS {
+                let mut out = Vec::new();
+                write_buffered(Pieces { data, lens }, &mut out);
+                assert_eq!(out, data, "{len} {lens:?}");
+                assert_eq!(Sha1::digest(Pieces { data, lens }), Sha1::digest(data));
+                assert_eq!(Sha256::digest(Pieces { data, lens }), Sha256::digest(data));
+                assert_eq!(Sha512::digest(Pieces { data, lens }), Sha512::digest(data));
+                for algorithm in [
+                    HashAlgorithm::Sha1,
+                    HashAlgorithm::Sha256,
+                    HashAlgorithm::Sha512,
+                ] {
+                    assert_eq!(
+                        algorithm.hash(Pieces { data, lens }),
+                        algorithm.hash(data),
+                        "{len} {lens:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // An RSA-SHA1 signature made with openssl verifies as rsa-sha1 only.
+    #[test]
+    fn rsa_sha1_signature_verifies() {
+        const PUBLIC_KEY: &str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAv9XYXG3uK95115mB4nJ37nGeNe2CrARm1agrbcnSk5oIaEfMZLUR/X8gPzoiNHZcfMZEVR6bAytxUhc5EvZIZrjSuEEeny+fFd/cTvcm3cOUUbIaUmSACj0dL2/KwW0LyUaza9z9zor7I5XdIl1M53qVd5GI62XBB76FH+Q0bWPZNkT4NclzTLspD/MTpNCCPhySM4Kdg5CuDczTH4aNzyS0TqgXdtw6A4Sdsp97VXT9fkPW9rso3lrkpsl/9EQ1mR/DWK6PBmRfIuSFuqnLKY6v/z2hXHxF7IoojfZLa2kZr9Aed4l9WheQOTA19k5r2BmlRw/W9CrgCBo0Sdj+KQIDAQAB";
+        const SIGNATURE: &str = "QD0i3lNehVAdBNLW1o5WZ9fg1JUHeWxnUq48Oqi8hf80WXBl7e7MBVPhibkEjgoAyU0dsoP8G9sn2BKqKwyD95JXMoDpflCnT3mkdoMcSLw4nG1W6tFmiQUOuHwzyo+0DtkpeH1lGk6J4CDl1+kjzp0+13G2mPG3n9b+zGWeUpIeELb/fQD52vJ5+VA97Lw2JsMttrmKtymPbes1Zinm5q6tMM6CI1BFhZWxUxwDKrKD1ltrchrU84oPNnyJ8EwVEGV2ZMnpSxoXYuDoyAogzKig8LHo3GIectMhGCmqGr0kTSB42zxITrCpJ3Se5K/35H8ZOAFfzIcORcIvVKH7/g==";
+        let key = VerifyingKeyType::Rsa
+            .verifying_key(&base64::LENIENT.decode(PUBLIC_KEY).unwrap())
+            .unwrap();
+        let signature = base64::LENIENT.decode(SIGNATURE).unwrap();
+        for (algorithm, value, valid) in [
+            (Algorithm::RsaSha1, " a@example.org\r\n", true),
+            (Algorithm::RsaSha1, " b@example.org\r\n", false),
+            (Algorithm::RsaSha256, " a@example.org\r\n", false),
+        ] {
+            let input = format!("From:{value}");
+            let header: (&[u8], &[u8]) = (b"From", value.as_bytes());
+            let result = key.verify(
+                &mut [header].into_iter(),
+                &signature,
+                Canonicalization::Simple,
+                algorithm,
+            );
+            assert_eq!(result.is_ok(), valid, "{algorithm:?} {value:?}");
+            let result = key.verify_bytes(input.as_bytes(), &signature, algorithm);
+            assert_eq!(result.is_ok(), valid, "{algorithm:?} {value:?}");
+        }
     }
 }

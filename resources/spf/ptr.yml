@@ -104,3 +104,76 @@ tests:
     sender: sender@test5.org
     ip: 192.168.5.5
     expect: fail
+
+---
+# The %{p} macro prefers a validated name of the current <domain>
+# (RFC 7208, Section 7.3), which include and redirect change. Each new
+# <domain> that uses it counts as one more lookup.
+
+name: Validated name follows the evaluated domain
+records:
+  ptr: 192.0.2.11 mx.in1.org,mx.out1.org
+  a: mx.in1.org 192.0.2.11
+  a: mx.out1.org 192.0.2.11
+  a: mx.out1.org.ok.org 127.0.0.2
+  spf: out1.org v=spf1 include:in1.org exists:%{p}.ok.org -all
+  spf: in1.org v=spf1 a:%{p}.none.org -all
+  ptr: 192.0.2.12 mx.out2.org,mx.in2.org
+  a: mx.in2.org 192.0.2.12
+  a: mx.out2.org 192.0.2.12
+  a: mx.in2.org.ok.org 127.0.0.2
+  spf: out2.org v=spf1 a:%{p}.none.org include:in2.org -all
+  spf: red2.org v=spf1 a:%{p}.none.org redirect=in2.org
+  spf: in2.org v=spf1 exists:%{p}.ok.org -all
+  ptr: 192.0.2.14 mx.in4.org,mx.out4.org
+  a: mx.in4.org 192.0.2.14
+  a: mx.out4.org 192.0.2.14
+  a: mx.in4.org.ok.org 127.0.0.2
+  spf: out4.org v=spf1 -include:in4.org +all exp=why.%{d}
+  spf: in4.org v=spf1 exists:%{p}.ok.org -all
+  exp: why.out4.org %{p} is not one of ours.
+  ptr: 192.0.2.15 mx.out5.org
+  a: mx.out5.org 192.0.2.15
+  a: mx.out5.org.ok.org 127.0.0.2
+  a: mx.out5.org.n1.org 10.0.0.12
+  a: mx.out5.org.n2.org 10.0.0.12
+  a: mx.out5.org.n3.org 10.0.0.12
+  a: mx.out5.org.n4.org 10.0.0.12
+  a: mx.out5.org.n5.org 10.0.0.12
+  a: mx.out5.org.n6.org 10.0.0.12
+  a: mx.out5.org.n7.org 10.0.0.12
+  a: mx.out5.org.none.org 10.0.0.12
+  spf: out5.org v=spf1 a:%{p}.n1.org a:%{p}.n2.org a:%{p}.n3.org a:%{p}.n4.org a:%{p}.n5.org a:%{p}.n6.org a:%{p}.n7.org include:in5.org exists:%{p}.ok.org -all
+  spf: in5.org v=spf1 -all
+  spf: out6.org v=spf1 a:%{p}.n1.org include:in6.org a:%{p}.n2.org include:in6.org ip4:192.0.2.15 -all
+  spf: out7.org v=spf1 a:%{p}.n1.org include:in6.org a:%{p}.n2.org include:in6.org a:%{p}.n3.org ip4:192.0.2.15 -all
+  spf: in6.org v=spf1 a:%{p}.none.org -all
+tests:
+  - domain: out1.org
+    sender: sender@out1.org
+    ip: 192.0.2.11
+    expect: pass
+  - domain: out2.org
+    sender: sender@out2.org
+    ip: 192.0.2.12
+    expect: pass
+  - domain: red2.org
+    sender: sender@red2.org
+    ip: 192.0.2.12
+    expect: pass
+  - domain: out4.org
+    sender: sender@out4.org
+    ip: 192.0.2.14
+    expect: fail mx.out4.org is not one of ours.
+  - domain: out5.org
+    sender: sender@out5.org
+    ip: 192.0.2.15
+    expect: pass
+  - domain: out6.org
+    sender: sender@out6.org
+    ip: 192.0.2.15
+    expect: pass
+  - domain: out7.org
+    sender: sender@out7.org
+    ip: 192.0.2.15
+    expect: permerror

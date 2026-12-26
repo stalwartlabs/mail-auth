@@ -2,13 +2,55 @@
 
 All notable changes to this project will be documented in this file. This project adheres to [Semantic Versioning](https://semver.org/).
 
-## [0.17.4] - Unreleased
+## [0.17.4] - 2026-12-26
+
+### Added
+- DKIM2:
+    - `MessageAuthenticator::with_max_dkim2_recreated_body` sets how many bytes of earlier bodies a verification recreates from the recipes of one message.
+    - `MessageAuthenticator::with_max_dkim2_lookup_time` sets how long a verification keeps starting DNS lookups.
+- DKIM:
+    - `DkimSigner::sign_chained_with_body_hash` signs a message in chunks with a body hash computed earlier, so that several signers hash the body once also when headers are prepended to the message.
+
+### Changed
+- DKIM2:
+    - Signatures are now checked before hashes (draft-ietf-dkim-dkim2-spec-12 Sections 14.5 to 14.7), so a message without valid signatures no longer causes the work of recreating its earlier revisions. When both are wrong, the signature error is reported; when a public key cannot be fetched for the moment, the result is `temperror` even if a hash is wrong or a strict Domain Policy Record is not met.
+    - The earlier bodies recreated for one message are limited to 256 MiB in total. Above the limit the result is `permerror` with `Dkim2Error::BodyNotAvailable`, whose text no longer mentions streamed messages.
+    - Once a verification has taken 20 seconds, it starts no more lookups of public keys and Domain Policy Records, and the result is `temperror`; before, a message with many signatures and unresponsive name servers could keep a verification waiting for a very long time.
+- SPF:
+    - An evaluation ends in `permerror` at the third mechanism whose DNS queries find no record (RFC 7208 Section 4.6.4, "void lookups"); before, only the limit of 10 terms applied. An `a` or `mx` without addresses of the client's IP family counts, and so do a `ptr` whose client has no PTR record and an `exists` that does not match.
+    - An evaluation that takes longer than 20 seconds ends in `temperror` instead of `permerror` (RFC 7208 Section 4.6.4). The time now starts at the first lookup that has to wait for an answer.
+
+### Performance
+- General:
+    - Checking an inbound message (DKIM, ARC, SPF and DMARC together) takes about 20% less time on x86_64 and 13.5% less on aarch64, measured with fat LTO, one codegen unit and the `aws-lc-rs` backend.
+    - Body hashes are computed when a verifier or signer first needs them instead of while the message is parsed, and DKIM, ARC and DKIM2 share them. The time of `AuthenticatedMessage::parse` therefore moves to the first verification.
+- DKIM and ARC:
+    - The body is scanned 32 bytes at a time, and `aws-lc-rs` parses an RSA key once, when its DNS record is read, instead of for each signature. The first parse of a key record takes longer, and a cached 2048-bit key takes about 1.7 KB more memory, which `heap_size` now counts.
+- DKIM2:
+    - Earlier revisions are hashed without writing them out in full, and body recipes are computed only for the lines between the equal start and end of both bodies.
+- SPF, DMARC and DNS:
+    - Lookups answered by the cache allocate less, and a cached DMARC record reserves only the memory it needs.
 
 ### Fixed
-- SPF: an `ip6` mechanism no longer matches IPv4 clients (RFC 7208 Section 5); before, they were compared as IPv4-mapped IPv6 addresses, so `ip6:::/0` matched every IPv4 client. Thanks to Zhaoyang Li and Xiang Li (AOSP Lab, Nankai University) for reporting.
-- `dns-doh`: the `reqwest` dependency no longer asks for its `webpki-roots` feature, which `reqwest` 0.13.2 removed; before, Cargo held `reqwest` at 0.13.1, or failed when another dependency needed a newer one (#79).
-- DMARC: a record whose version is not exactly `DMARC1` (such as `v=dmarc1`) is ignored, and so are all the records of a name that publishes several (RFC 9989 Sections 4.7 and 4.10); before, the first one in the DNS answer was applied (#81).
-- DMARC: an invalid tag value no longer makes the result `permerror` (RFC 9989 Sections 4.8 and 4.10.1). A record with an invalid `p`, `sp` or `np` counts as `p=none` if it has a valid `rua`, otherwise DMARC does not apply; other invalid tags take their default, and invalid URIs are left out. A record that repeats a tag is skipped, so it no longer hides a valid record at another name (#82). For the records that authorize external report destinations, the version must also be exactly `DMARC1`, an invalid tag value no longer prevents the authorization, and several records still authorize.
+- SPF:
+    - The result of a nested `include` is now applied at every level (RFC 7208 Section 5.2). Before, when an included record passed, the qualifier of the innermost `include` became the final result: with two or more levels and a qualifier other than `+`, a sender could get `pass` instead of `fail` or the reverse. The `exp=` explanation of a failed `include` is now expanded with the domain of the including record instead of the included one (Sections 5.2 and 6.2).
+    - When the check of an included record ends in `temperror` or `permerror`, `SpfOutput::report_address` now follows the `ra=`, `rp=` and `rr=` of the checked domain's record, or of its redirect target; before, those of the included record were used, which RFC 6652 Section 3 forbids.
+    - The `%{p}` macro is resolved again when an `include` or `redirect` changes the domain being evaluated, so that a validated name of the current domain is preferred (RFC 7208 Section 7.3); before, the name found for the first domain that used it was kept. Every time it is resolved counts as one lookup towards the limit of 10.
+    - An `ip6` mechanism no longer matches IPv4 clients (RFC 7208 Section 5); before, they were compared as IPv4-mapped IPv6 addresses, so `ip6:::/0` matched every IPv4 client. Thanks to Zhaoyang Li and Xiang Li (AOSP Lab, Nankai University) for reporting.
+- `dns-doh`:
+    - The `reqwest` dependency no longer asks for its `webpki-roots` feature, which `reqwest` 0.13.2 removed; before, Cargo held `reqwest` at 0.13.1, or failed when another dependency needed a newer one (#79).
+- DMARC:
+    - A record whose version is not exactly `DMARC1` (such as `v=dmarc1`) is ignored, and so are all the records of a name that publishes several (RFC 9989 Sections 4.7 and 4.10); before, the first one in the DNS answer was applied (#81).
+    - An invalid tag value no longer makes the result `permerror` (RFC 9989 Sections 4.8 and 4.10.1). A record with an invalid `p`, `sp` or `np` counts as `p=none` if it has a valid `rua`, otherwise DMARC does not apply; other invalid tags take their default, and invalid URIs are left out. A record that repeats a tag is skipped, so it no longer hides a valid record at another name (#82). For the records that authorize external report destinations, the version must also be exactly `DMARC1`, an invalid tag value no longer prevents the authorization, and several records still authorize.
+- ARC:
+    - With strict parsing off, the body is hashed for at most 50 `ARC-Message-Signature` headers with a body length tag (`l=`); before, there was no limit, so a message with thousands of them took CPU time proportional to their number times the body size. The result of verifying a message does not change: a chain of more than 50 sets still fails with `ArcError::ChainTooLong`. When a streamed message has more than 50 of these headers, sealing it with `ArcSealer::body_length`, or adding a DKIM signature with a body length to it, can fail with `Error::BodyNotAvailable`, because the hash may no longer be there.
+    - `ArcOutput::can_be_sealed` is now `false` when validation failed before the chain could be read (more than 50 sets, an ARC header that does not parse, or `ARC-Message-Signature` headers without the same number of the other two), and `ArcSealer::seal` returns `ArcError::InvalidChainValidation`; before, it added a set with `i=1` and `cv=none` on top of the failed chain (RFC 8617 Section 5.2).
+    - `ArcOutput::can_be_sealed` is now `false` for a chain that has 50 sets or a set numbered 50, and `ArcSealer::seal` returns `ArcError::InvalidChainValidation`; before, it added a set with `i=51`, which RFC 8617 Section 4.2.1 does not allow and which made every validator fail the chain.
+    - An `ARC-Seal` with `cv=fail` now signs only its own ARC set, as RFC 8617 Section 5.1.2 requires; before, it also signed the earlier sets.
+- DKIM:
+    - `DkimSigner::sign_chained` now reads its chunks as one message wherever they are cut. Before, header reading stopped at an empty chunk between two others, and a header field, or the body, divided between chunks was read as something else; in these cases the signature did not verify.
+- `dns-hickory`:
+    - A program that uses the `rust-crypto` backend without `rustls-platform-verifier` now links; before, the linker did not find `_critical_section_1_0_acquire`, because nothing enabled the `std` feature of `once_cell`, which `hickory-proto` needs.
 
 ## [0.17.3] - 2026-12-20
 

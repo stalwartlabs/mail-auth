@@ -4,12 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0 OR MIT
  */
 
-use super::{ArcError, ChainLink, ChainValidation};
+use super::{ArcError, ChainLink, ChainValidation, MAX_ARC_SETS};
 use crate::SystemTime;
 use crate::dns::DnsCache;
 use crate::{
     ArcOutput, AuthenticatedMessage, DkimResult, Error, MessageAuthenticator, Parameters,
-    crypto::HashAlgorithm,
     dkim::{Canonicalization, verify::Verifier},
     dkim::{DomainKey, VerifySignature},
     headers::Header,
@@ -77,7 +76,7 @@ impl MessageAuthenticator {
         let arc_headers = message.ams_headers.len();
         if arc_headers == 0 {
             return ArcOutput::default();
-        } else if arc_headers > 50 {
+        } else if arc_headers > MAX_ARC_SETS {
             return ArcOutput::default()
                 .with_result(DkimResult::Fail(Error::Arc(ArcError::ChainTooLong)));
         } else if (arc_headers != message.as_headers.len())
@@ -121,18 +120,13 @@ impl MessageAuthenticator {
                     output.result = DkimResult::Fail(Error::Arc(ArcError::InvalidChainValidation));
                 } else if pos == arc_headers - 1 {
                     if signature.x == 0 || (signature.x > signature.t && signature.x > now) {
-                        let ha = HashAlgorithm::from(signature.a);
-                        let bh = &message
-                            .body_hashes
-                            .iter()
-                            .find(|(c, h, l, _)| {
-                                c == &signature.cb && h == &ha && l == &signature.l
-                            })
-                            .unwrap()
-                            .3;
-                        if bh != &signature.bh {
-                            output.result =
-                                DkimResult::Neutral(Error::Arc(ArcError::BodyHashMismatch));
+                        match message.body_hash(signature.into()) {
+                            Ok(body_hash) if body_hash.as_ref() == signature.bh => {}
+                            Ok(_) => {
+                                output.result =
+                                    DkimResult::Neutral(Error::Arc(ArcError::BodyHashMismatch));
+                            }
+                            Err(err) => output.result = DkimResult::Neutral(err),
                         }
                     } else {
                         output.result = DkimResult::Neutral(Error::Arc(ArcError::SignatureExpired));
