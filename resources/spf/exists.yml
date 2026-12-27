@@ -16,6 +16,14 @@ tests:
   - domain: ip6.test.org
     sender: sender@ip6.test.org
     ip: 167.1.2.3
+    expect: fail
+  - domain: ip6.test.org
+    sender: sender@ip6.test.org
+    ip: a:b::c:a
+    expect: fail
+  - domain: ip4.test.org
+    sender: sender@ip4.test.org
+    ip: a:b::c:a
     expect: pass
   - domain: mixed.test.org
     sender: sender@mixed.test.org

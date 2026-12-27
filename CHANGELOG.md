@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.17.5] - Unreleased
+
+### Fixed
+- SPF:
+    - An `exists` mechanism matches only when the name has an A record, also for IPv6 clients (RFC 7208 Section 5.7); before, a name with only AAAA records matched too, so a sender could get `pass` instead of `fail` (#83).
+
 ## [0.17.4] - 2026-12-26
 
 ### Added

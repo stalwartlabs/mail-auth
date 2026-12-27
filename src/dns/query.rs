@@ -410,6 +410,37 @@ mod test {
         assert_eq!(is_cached(&caches, MISSING), [false; 4]);
     }
 
+    // `ipv4_exists` answers from the A cache, queries otherwise and stores nothing.
+    #[tokio::test]
+    async fn ipv4_exists_uses_the_cache() {
+        let resolver = resolver();
+        let caches = DummyCaches::new();
+        let expires = Instant::now() + Duration::from_secs(60);
+        let exists = |name| resolver.ipv4_exists(name, Some(&caches.ipv4));
+        let records = |records| {
+            Ok(RecordSet {
+                records,
+                dnssec_status: DnssecStatus::Indeterminate,
+            })
+        };
+
+        assert_eq!(
+            exists(SERVFAIL).await,
+            Err(Error::Dns(DnsError::Resolver(String::new())))
+        );
+        assert_eq!(exists(MISSING).await, Ok(false));
+        assert_eq!(is_cached(&caches, MISSING), [false; 4]);
+
+        for (entry, expected) in [
+            (Err(NXDOMAIN), false),
+            (records(Arc::new([])), false),
+            (records(Arc::new([Ipv4Addr::LOCALHOST])), true),
+        ] {
+            caches.ipv4.insert(SERVFAIL.into(), entry, expires);
+            assert_eq!(exists(SERVFAIL).await, Ok(expected));
+        }
+    }
+
     // A cached parse result only answers lookups of its own record type.
     #[tokio::test]
     async fn txt_cache_entries_are_bound_to_their_record_type() {

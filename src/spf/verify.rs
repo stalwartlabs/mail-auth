@@ -121,8 +121,9 @@ impl MessageAuthenticator {
     ///
     /// - TXT for the `v=spf1` record of the domain, and of every `include:`
     ///   and `redirect=` target.
-    /// - A or AAAA (depending on the client IP family) for the `a`, `mx`,
-    ///   `ptr` and `exists` mechanisms.
+    /// - A or AAAA (depending on the client IP family) for the `a`, `mx` and
+    ///   `ptr` mechanisms.
+    /// - A, also for IPv6 clients, for the `exists` mechanism.
     /// - MX for the `mx` mechanism.
     /// - PTR for the `ptr` mechanism and the `p` macro.
     /// - TXT for the `exp=` explanation, only on a `fail` result.
@@ -428,14 +429,13 @@ impl MessageAuthenticator {
                         }
 
                         if let Ok(exists) = self
-                            .exists(
+                            .ipv4_exists(
                                 &*macro_string.expand(
                                     values.at(&domain, &validated_domain),
                                     &domain,
                                     true,
                                 ),
                                 params.ipv4_cache(),
-                                params.ipv6_cache(),
                             )
                             .await
                         {

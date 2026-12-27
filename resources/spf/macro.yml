@@ -16,7 +16,7 @@ tests:
 ---
 name: Macro expansion 2
 records:
-  aaaa: 1.0.b.c.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6._spf.example.com a:b::c:d
+  a: 1.0.b.c.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6._spf.example.com 192.1.1.2
   aaaa: mx.example.org 2001:db8::cb01
   a: mx.example.org 192.0.2.3
   a: bad.strong.lp.3.2.0.192.in-addr._spf.example.com 192.1.1.1

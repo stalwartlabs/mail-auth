@@ -8,7 +8,7 @@
 
 use super::{
     DnsEntry, DnssecStatus, IpLookupStrategy, Mx, Negative, RecordSet, ResolverCache, ToFqdn,
-    TxtRecord, TxtRecordParser, UnwrapTxtRecord,
+    TxtRecord, TxtRecordParser, UnwrapTxtRecord, query::QueryError,
 };
 use crate::{DnsError, Error, MessageAuthenticator};
 use std::{
@@ -396,8 +396,9 @@ impl MessageAuthenticator {
         Ok(ptr)
     }
 
-    /// Returns `true` if `key` has at least one A or AAAA record, as needed by
-    /// the SPF `exists` mechanism (RFC 7208 Section 5.7).
+    /// Returns `true` if `key` has at least one A or AAAA record. The SPF
+    /// `exists` mechanism does not use it, as only A records match there
+    /// (RFC 7208 Section 5.7).
     ///
     /// Returns `true` without querying when a cache holds an A or AAAA answer
     /// with records, and `false` without querying when the caches hold a
@@ -419,6 +420,24 @@ impl MessageAuthenticator {
         match cached {
             Some(exists) => Ok(exists),
             None => self.resolve_exists(&key.to_fqdn()).await,
+        }
+    }
+
+    pub(crate) async fn ipv4_exists(
+        &self,
+        key: impl ToFqdn,
+        cache: Option<&impl ResolverCache<Box<str>, Result<RecordSet<Ipv4Addr>, Negative>>>,
+    ) -> crate::Result<bool> {
+        if let Some(entry) = cache
+            .as_ref()
+            .and_then(|c| c.get::<str>(&key.to_fqdn_in(&mut None)))
+        {
+            return Ok(entry.is_ok_and(|set| !set.records.is_empty()));
+        }
+        match self.resolve_ipv4(&key.to_fqdn()).await {
+            Ok(records) => Ok(!records.entry.is_empty()),
+            Err(QueryError::NotFound { .. }) => Ok(false),
+            Err(QueryError::Other(err)) => Err(err),
         }
     }
 }
