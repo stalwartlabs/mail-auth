@@ -1169,7 +1169,7 @@ async fn verify_signature_groups() {
     );
 }
 
-// §14.5: key record problems are reported with the selector.
+// §14.5: key record problems are reported with the selector; the h= and s= tags are ignored (dkim2-dns §4).
 #[tokio::test]
 async fn verify_public_key_errors() {
     let original = original();
@@ -1235,6 +1235,12 @@ async fn verify_public_key_errors() {
                 i: 1,
                 selector: selector(),
             }),
+        ),
+        (
+            DomainKey::parse(ed25519.replace("p=", "h=sha1; s=tlsrpt; p=").as_bytes())
+                .unwrap()
+                .into(),
+            Dkim2Result::Pass,
         ),
     ] {
         let caches = DummyCaches::new();

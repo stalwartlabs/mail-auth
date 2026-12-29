@@ -54,7 +54,8 @@ impl MessageAuthenticator {
     /// - [`DkimResult::Fail`]: the cryptographic check failed, or the `i=`
     ///   domain does not match `d=` (honouring `t=s`).
     /// - [`DkimResult::PermError`]: the key record is missing, invalid,
-    ///   revoked or of an unsupported type (also for a missing ATPS record).
+    ///   revoked, of an unsupported type or not allowed for email (`s=`) or for
+    ///   the hash algorithm (`h=`); also for a missing ATPS record.
     /// - [`DkimResult::TempError`]: a DNS resolver error occurred.
     /// - [`DkimResult::None`]: never returned by this function.
     ///
@@ -139,7 +140,10 @@ impl MessageAuthenticator {
             let record = match self
                 .txt_lookup::<DomainKey>(signature.domain_key(), params.txt_cache())
                 .await
-            {
+                .and_then(|record| {
+                    record.check_email_use(signature.a)?;
+                    Ok(record)
+                }) {
                 Ok(record) => record,
                 Err(err) => {
                     output.push(DkimOutput::dns_error(err).with_signature(signature));
@@ -535,14 +539,16 @@ pub(crate) mod test {
         time::{Duration, Instant},
     };
 
-    use encodify::base32;
+    use encodify::{base32, base64};
     use mail_parser::MessageParser;
 
     use crate::{
-        AuthenticatedMessage, DkimResult, MessageAuthenticator,
+        AuthenticatedMessage, DkimResult, DnsError, Error, MessageAuthenticator,
+        crypto::{CryptoError, Ed25519Key},
         dkim::DomainKey,
-        dkim::{HashAlgorithm, Signature, verify::Verifier},
+        dkim::{DkimSigner, HashAlgorithm, Signature, verify::Verifier},
         dns::cache::test::DummyCaches,
+        headers::HeaderWriter,
         parse::TxtRecordParser,
     };
 
@@ -613,6 +619,48 @@ pub(crate) mod test {
                 crate::dkim::DkimError::UnsupportedAlgorithm
             ))
         );
+    }
+
+    // RFC 6376 3.6.1 and 6.1.2: a key verifies email only when s= and h= allow it.
+    #[tokio::test]
+    async fn dkim_honours_key_restrictions() {
+        let key = Ed25519Key::from_pkcs8_der(&Ed25519Key::generate_pkcs8().unwrap()).unwrap();
+        let public_key = base64::STANDARD.encode(key.public_key());
+        let message = "From: bill@example.com\r\nSubject: hi\r\n\r\nbody\r\n";
+        let signature = DkimSigner::from_key(key)
+            .domain("example.com")
+            .selector("s")
+            .headers(["From", "Subject"])
+            .sign(message.as_bytes())
+            .unwrap();
+        let raw = signature.to_header() + message;
+        let message = AuthenticatedMessage::parse(raw.as_bytes()).unwrap();
+        let resolver = MessageAuthenticator::new_system_conf().unwrap();
+
+        let service = || DkimResult::PermError(Error::Dns(DnsError::InvalidRecordType));
+        let hash = || DkimResult::PermError(Error::Crypto(CryptoError::IncompatibleAlgorithms));
+        for (tags, expected) in [
+            ("", DkimResult::Pass),
+            ("s=email;", DkimResult::Pass),
+            ("s=*;", DkimResult::Pass),
+            ("s=tlsrpt : Email;", DkimResult::Pass),
+            ("s=tlsrpt;", service()),
+            ("s=;", service()),
+            ("h=sha256;", DkimResult::Pass),
+            ("h=sha1:sha256;", DkimResult::Pass),
+            ("h=sha1;", hash()),
+            ("h=sha3;", hash()),
+            ("h=;", hash()),
+        ] {
+            let record = format!("v=DKIM1; k=ed25519; {tags} p={public_key}");
+            let caches = DummyCaches::new().with_txt(
+                "s._domainkey.example.com.".to_string(),
+                DomainKey::parse(record.as_bytes()).unwrap(),
+                Instant::now() + Duration::new(3600, 0),
+            );
+            let output = resolver.verify_dkim(caches.parameters(&message)).await;
+            assert_eq!(output[0].result(), &expected, "{tags}");
+        }
     }
 
     #[tokio::test]

@@ -32,7 +32,8 @@ pub enum DnsError {
     RecordNotFound(u16),
     /// Records were returned, but none of them could be parsed as the expected
     /// record type (for example, a TXT record without `v=spf1` when an SPF
-    /// record was requested).
+    /// record was requested), or the `s=` tag of a DKIM key record does not
+    /// allow email.
     InvalidRecordType,
     /// More than one record of the requested type remained after discarding
     /// the records that belong to another type or version.

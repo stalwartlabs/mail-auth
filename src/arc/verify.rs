@@ -35,7 +35,8 @@ impl MessageAuthenticator {
     ///   seal failed cryptographic verification.
     /// - `Neutral`: an ARC header could not be parsed, or the newest
     ///   `ARC-Message-Signature` has expired or its body hash does not match.
-    /// - `PermError`: a key record is missing or invalid.
+    /// - `PermError`: a key record is missing, invalid, or not allowed for email
+    ///   (`s=`) or for the hash algorithm (`h=`).
     /// - `TempError`: a key lookup failed with a transient DNS error.
     ///
     /// # Example
@@ -155,7 +156,10 @@ impl MessageAuthenticator {
         let record = match self
             .txt_lookup::<DomainKey>(signature.domain_key(), params.txt_cache())
             .await
-        {
+            .and_then(|record| {
+                record.check_email_use(signature.a)?;
+                Ok(record)
+            }) {
             Ok(record) => record,
             Err(err) => {
                 return output.with_result(err.into());
@@ -172,7 +176,10 @@ impl MessageAuthenticator {
             let record = match self
                 .txt_lookup::<DomainKey>(seal.domain_key(), params.txt_cache())
                 .await
-            {
+                .and_then(|record| {
+                    record.check_email_use(seal.a)?;
+                    Ok(record)
+                }) {
                 Ok(record) => record,
                 Err(err) => {
                     return output.with_result(err.into());

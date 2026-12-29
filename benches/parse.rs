@@ -5,7 +5,9 @@
  */
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-use mail_auth::{AuthenticatedMessage, dmarc::DmarcRecord, dns::TxtRecordParser, spf::SpfRecord};
+use mail_auth::{
+    AuthenticatedMessage, dkim::DomainKey, dmarc::DmarcRecord, dns::TxtRecordParser, spf::SpfRecord,
+};
 use std::hint::black_box;
 
 const FIXTURES: [(&str, &str, bool); 3] = [
@@ -46,6 +48,25 @@ const DMARC_RECORDS: [(&str, &str); 3] = [
     (
         "all-tags",
         "v=DMARC1; p=reject; sp=quarantine; np=reject; adkim=s; aspf=r; fo=d:s; pct=100; ri=86400; t=n; psd=n; rua=mailto:a1b2c3d4@dmarc-reports.example.com,mailto:Postmaster@Example.org!10m; ruf=mailto:failures%2Bdmarc@example.net",
+    ),
+];
+
+const DOMAIN_KEY_RECORDS: [(&str, &str); 4] = [
+    (
+        "ed25519",
+        "v=DKIM1; k=ed25519; p=11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=",
+    ),
+    (
+        "ed25519-all-tags",
+        "v=DKIM1; h=sha256; k=ed25519; s=email; t=s; p=11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=",
+    ),
+    (
+        "ed25519-other-service",
+        "v=DKIM1; h=sha1:sha256; k=ed25519; s=tlsrpt; p=11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=",
+    ),
+    (
+        "rsa",
+        "v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDkHlOQoBTzWRiGs5V6NpP3idY6Wk08a5qhdR6wy5bdOKb2jLQiY/J16JYi0Qvx/byYzCNb3W91y3FutACDfzwQ/BC/e/8uBsCR+yz1Lxj+PL6lHvqMKrM3rG4hstT5QjvHO9PzoxZyVYLzBfO2EeC3Ip3G+2kryOTIKT+l/K4w3QIDAQAB",
     ),
 ];
 
@@ -101,5 +122,16 @@ fn parse_dmarc(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, parse, parse_spf, parse_dmarc);
+fn parse_domain_key(c: &mut Criterion) {
+    let mut group = c.benchmark_group("parse/domain-key");
+    for (label, record) in DOMAIN_KEY_RECORDS {
+        group.throughput(Throughput::Bytes(record.len() as u64));
+        group.bench_function(label, |b| {
+            b.iter(|| DomainKey::parse(black_box(record.as_bytes())))
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, parse, parse_spf, parse_dmarc, parse_domain_key);
 criterion_main!(benches);

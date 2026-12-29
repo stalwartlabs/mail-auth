@@ -17,7 +17,8 @@ use crate::{
     crypto::VerifyingKeyType,
     dkim::DomainKey,
     dkim::{
-        RR_EXPIRATION, RR_SIGNATURE, RR_UNKNOWN_TAG, RR_VERIFICATION, record::R_MULTIPLE_RECORDS,
+        RR_EXPIRATION, RR_SIGNATURE, RR_UNKNOWN_TAG, RR_VERIFICATION,
+        record::{R_HASH_OTHER, R_MULTIPLE_RECORDS, R_SVC_OTHER},
     },
     parse::*,
 };
@@ -283,13 +284,23 @@ impl TxtRecordParser for DomainKey {
                         return Err(Error::Dns(DnsError::InvalidRecordType));
                     }
                 }
-                H => flags |= header.flags::<HashAlgorithm>(),
+                H => {
+                    flags |= match header.flags::<HashAlgorithm>() {
+                        0 => R_HASH_OTHER,
+                        hashes => hashes,
+                    }
+                }
                 P => {
                     if let Some(bytes) = header.base64() {
                         public_key = Some(bytes);
                     }
                 }
-                S => flags |= header.flags::<Service>(),
+                S => {
+                    flags |= match header.flags::<Service>() {
+                        0 => R_SVC_OTHER,
+                        services => services,
+                    }
+                }
                 T => flags |= header.flags::<Flag>(),
                 K => {
                     if let Some(ch) = header.next_skip_whitespaces() {

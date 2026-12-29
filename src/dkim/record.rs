@@ -8,14 +8,17 @@
 //! record and the RFC 6541 ATPS record.
 
 use super::Canonicalization;
-use crate::crypto::{Algorithm, VerifyingKey};
+use crate::{
+    DnsError, Error,
+    crypto::{Algorithm, CryptoError, HashAlgorithm, R_HASH_SHA1, R_HASH_SHA256, VerifyingKey},
+};
 
 /// A DKIM1 public key record (RFC 6376, Section 3.6.1).
 ///
 /// Parsed from the TXT record at `<selector>._domainkey.<domain>` with
 /// [`TxtRecordParser::parse`](crate::parse::TxtRecordParser::parse); the
 /// verifier fetches it for every signature. Holds the public key (`p=`, of
-/// type `k=`) and the `t=` flags.
+/// type `k=`) and the `h=`, `s=` and `t=` restrictions.
 pub struct DomainKey {
     pub(crate) p: Box<dyn VerifyingKey + Send + Sync>,
     pub(crate) f: u64,
@@ -51,6 +54,11 @@ pub(crate) const R_SVC_EMAIL: u64 = 0x08;
 pub(crate) const R_FLAG_TESTING: u64 = 0x10;
 pub(crate) const R_FLAG_MATCH_DOMAIN: u64 = 0x20;
 pub(crate) const R_MULTIPLE_RECORDS: u64 = 0x80;
+pub(crate) const R_SVC_OTHER: u64 = 0x100;
+pub(crate) const R_HASH_OTHER: u64 = 0x200;
+
+const R_SVC_ANY: u64 = R_SVC_ALL | R_SVC_EMAIL | R_SVC_OTHER;
+const R_HASH_ANY: u64 = R_HASH_SHA1 | R_HASH_SHA256 | R_HASH_OTHER;
 
 pub(crate) const RR_DNS: u8 = 0x01;
 pub(crate) const RR_OTHER: u8 = 0x02;
@@ -108,6 +116,18 @@ impl DomainKey {
     /// (draft-ietf-dkim-dkim2-spec Section 3.7).
     pub fn has_multiple_records(&self) -> bool {
         (self.f & R_MULTIPLE_RECORDS) != 0
+    }
+
+    pub(crate) fn check_email_use(&self, algorithm: Algorithm) -> crate::Result<()> {
+        if self.f & R_SVC_ANY == R_SVC_OTHER {
+            Err(Error::Dns(DnsError::InvalidRecordType))
+        } else if self.f & R_HASH_ANY != 0
+            && self.f & u64::from(HashAlgorithm::from(algorithm)) == 0
+        {
+            Err(Error::Crypto(CryptoError::IncompatibleAlgorithms))
+        } else {
+            Ok(())
+        }
     }
 
     pub(crate) fn verify<'a>(
