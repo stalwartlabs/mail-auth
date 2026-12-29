@@ -139,7 +139,9 @@ struct SignableSet<'a> {
 impl Writable for SignableSet<'_> {
     fn write(self, writer: &mut impl Writer) {
         self.headers.write(writer);
-        self.set.signature.write(writer, false);
+        self.set
+            .signature
+            .write(writer, Some(self.set.signature.ch));
     }
 }
 
@@ -164,7 +166,9 @@ impl Writable for SignableChain<'_> {
         }
 
         self.set.results.write(writer, self.set.seal.i, false);
-        self.set.signature.write(writer, false);
+        self.set
+            .signature
+            .write(writer, Some(Canonicalization::Relaxed));
         writer.write(b"\r\n");
         self.set.seal.write(writer, false);
     }
@@ -411,6 +415,37 @@ mod test {
                     let sealed = sealer.seal(&message, &results, &output).unwrap();
                     assert_eq!(sealed.signature.bh, expected.as_ref());
                     assert_eq!(message.digests.len(), 1);
+                }
+            }
+        }
+    }
+
+    // The seal covers the relaxed form of the message signature, whatever its c= tag and h= lengths.
+    #[tokio::test]
+    async fn sealed_message_verifies_with_each_header_canonicalization() {
+        let resolver = MessageAuthenticator::new_system_conf().unwrap();
+        let caches = ed25519_caches();
+        let results = AuthenticationResults::new("scamorza.org");
+        let raw = "From: a@manchego.org\r\nTo: b@scamorza.org\r\n\r\nbody\r\n";
+        for ch in [Canonicalization::Relaxed, Canonicalization::Simple] {
+            for len in 1..=80 {
+                for headers in [
+                    vec!["From".to_string(), "x".repeat(len)],
+                    vec!["x".repeat(len)],
+                ] {
+                    let message = AuthenticatedMessage::parse(raw.as_bytes()).unwrap();
+                    let output = resolver.verify_arc(caches.parameters(&message)).await;
+                    let sealed = ArcSealer::from_key(ed25519_key())
+                        .domain("scamorza.org")
+                        .selector("ed")
+                        .headers(headers)
+                        .header_canonicalization(ch)
+                        .seal(&message, &results, &output)
+                        .unwrap();
+                    let raw = sealed.to_header() + raw;
+                    let message = AuthenticatedMessage::parse(raw.as_bytes()).unwrap();
+                    let output = resolver.verify_arc(caches.parameters(&message)).await;
+                    assert_eq!(output.result(), &DkimResult::Pass, "{raw}");
                 }
             }
         }

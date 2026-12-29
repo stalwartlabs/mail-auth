@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.17.6] - Unreleased
+
+### Fixed
+- DKIM and ARC:
+    - `DKIM-Signature` and `ARC-Message-Signature` headers are no longer folded between `b=` and the signature; before, verifiers that keep that whitespace when they remove the signature, such as Gmail, failed the signature (#84).
+    - Signatures made with relaxed header canonicalization verify when the first name in `h=` has 74 or more characters; before, the header was folded twice in front of `h=`, but the signed text had two spaces there.
+    - An `ARC-Seal` added with simple header canonicalization for the `ARC-Message-Signature` verifies; before, the seal covered the simple form of that header, not the relaxed form that RFC 8617 Section 4.1.3 requires.
+
 ## [0.17.5] - 2026-12-27
 
 ### Fixed

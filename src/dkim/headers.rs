@@ -64,7 +64,7 @@ impl Signature {
 
         let mut bw = 1;
         for (num, h) in self.h.iter().enumerate() {
-            if bw + h.len() + 1 >= 76 {
+            if num > 0 && bw + h.len() + 1 >= 76 {
                 writer.write(new_line);
                 bw = 1;
             }
@@ -109,10 +109,18 @@ impl Signature {
             }
         }
 
-        for (tag, value) in [(&b"; bh="[..], &self.bh), (&b"; b="[..], &self.b)] {
-            writer.write_len(tag, &mut bw);
-            base64::STANDARD.encode_folded(value, &mut bw, fold, |piece| writer.write(piece));
+        writer.write_len(b"; bh=", &mut bw);
+        base64::STANDARD.encode_folded(&self.bh, &mut bw, fold, |piece| writer.write(piece));
+
+        if bw + b"; b=".len() >= fold.width {
+            writer.write(b";");
+            writer.write(new_line);
+            bw = fold.indent;
+        } else {
+            writer.write_len(b"; ", &mut bw);
         }
+        writer.write_len(b"b=", &mut bw);
+        base64::STANDARD.encode_folded(&self.b, &mut bw, fold, |piece| writer.write(piece));
 
         writer.write(b";");
         if as_header {
@@ -132,5 +140,51 @@ impl Display for Signature {
         let mut buf = Vec::with_capacity(HEADER_CAPACITY);
         self.write(&mut buf, false);
         f.write_str(&to_str_lossy(&buf))
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use crate::{
+        dkim::{Canonicalization, Signature},
+        headers::HeaderWriter,
+    };
+
+    // The b= value starts on the line of its tag, no line is blank, and the text before b= is the text that was hashed (#84).
+    #[test]
+    fn dkim_header_never_folds_after_b_tag() {
+        for ch in [Canonicalization::Relaxed, Canonicalization::Simple] {
+            for len in 1..=160 {
+                let mut signature = Signature {
+                    d: "example.com".to_string(),
+                    s: "default".to_string(),
+                    h: vec![
+                        "f".repeat(len / 2 + 1),
+                        "x".repeat(len % 70 + 1),
+                        "y".repeat(len / 3),
+                    ],
+                    bh: vec![0; 32],
+                    ch,
+                    ..Default::default()
+                };
+                let mut hashed = Vec::new();
+                signature.write(&mut hashed, false);
+                let hashed = String::from_utf8(hashed).unwrap();
+
+                signature.b = vec![0; 256];
+                let header = signature.to_header();
+                let (tags, value) = header.rsplit_once("b=").unwrap();
+                assert!(value.starts_with('A'), "{header:?}");
+                assert!(!header.contains("\r\n\t\r\n"), "{header:?}");
+
+                let tags = match ch {
+                    Canonicalization::Relaxed => tags
+                        .replace("\r\n\t", " ")
+                        .replace("DKIM-Signature: ", "dkim-signature:"),
+                    Canonicalization::Simple => tags.to_string(),
+                };
+                assert_eq!(hashed, format!("{tags}b=;"));
+            }
+        }
     }
 }

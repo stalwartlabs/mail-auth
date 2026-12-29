@@ -13,10 +13,12 @@ use crate::{
 use encodify::{Fold, base64};
 
 impl Signature {
-    pub(crate) fn write(&self, writer: &mut impl Writer, as_header: bool) {
-        let (header, new_line) = match self.ch {
-            Canonicalization::Relaxed if !as_header => (&b"arc-message-signature:"[..], &b" "[..]),
-            _ => (&b"ARC-Message-Signature: "[..], &b"\r\n\t"[..]),
+    pub(crate) fn write(&self, writer: &mut impl Writer, canonicalized: Option<Canonicalization>) {
+        let (header, new_line) = match canonicalized {
+            Some(Canonicalization::Relaxed) => (&b"arc-message-signature:"[..], &b" "[..]),
+            Some(Canonicalization::Simple) | None => {
+                (&b"ARC-Message-Signature: "[..], &b"\r\n\t"[..])
+            }
         };
         let fold = Fold {
             separator: new_line,
@@ -41,7 +43,7 @@ impl Signature {
 
         let mut bw = 1;
         for (num, h) in self.h.iter().enumerate() {
-            if bw + h.len() + 1 >= 76 {
+            if num > 0 && bw + h.len() + 1 >= 76 {
                 writer.write(new_line);
                 bw = 1;
             }
@@ -74,13 +76,21 @@ impl Signature {
             }
         }
 
-        for (tag, value) in [(&b"; bh="[..], &self.bh), (&b"; b="[..], &self.b)] {
-            writer.write_len(tag, &mut bw);
-            base64::STANDARD.encode_folded(value, &mut bw, fold, |piece| writer.write(piece));
+        writer.write_len(b"; bh=", &mut bw);
+        base64::STANDARD.encode_folded(&self.bh, &mut bw, fold, |piece| writer.write(piece));
+
+        if bw + b"; b=".len() >= fold.width {
+            writer.write(b";");
+            writer.write(new_line);
+            bw = fold.indent;
+        } else {
+            writer.write_len(b"; ", &mut bw);
         }
+        writer.write_len(b"b=", &mut bw);
+        base64::STANDARD.encode_folded(&self.b, &mut bw, fold, |piece| writer.write(piece));
 
         writer.write(b";");
-        if as_header {
+        if canonicalized.is_none() {
             writer.write(b"\r\n");
         }
     }
@@ -181,7 +191,7 @@ impl AuthenticationResults<'_> {
 impl HeaderWriter for SealedSet<'_> {
     fn write_header(&self, writer: &mut impl Writer) {
         self.seal.write(writer, true);
-        self.signature.write(writer, true);
+        self.signature.write(writer, None);
         self.results.write(writer, self.seal.i, true);
     }
 }
@@ -212,7 +222,7 @@ mod test {
         )
         .unwrap();
         let mut buf = Vec::new();
-        signature.write(&mut buf, true);
+        signature.write(&mut buf, None);
         let header = String::from_utf8(buf).unwrap();
         let value = header.strip_prefix("ARC-Message-Signature: ").unwrap();
         assert_eq!(
@@ -240,5 +250,24 @@ mod test {
         let header = String::from_utf8(buf).unwrap();
         let value = header.strip_prefix("ARC-Seal: ").unwrap();
         assert_eq!(Seal::parse(value.as_bytes()).unwrap(), seal, "{header:?}");
+    }
+
+    // The b= value starts on the line of its tag (#84).
+    #[test]
+    fn arc_message_signature_never_folds_after_b_tag() {
+        for len in 1..=70 {
+            let signature = Signature {
+                i: 1,
+                h: vec!["From".to_string(), "x".repeat(len)],
+                bh: vec![0; 32],
+                b: vec![0; 256],
+                ..Default::default()
+            };
+            let mut header = Vec::new();
+            signature.write(&mut header, None);
+            let header = String::from_utf8(header).unwrap();
+            let (_, value) = header.rsplit_once("b=").unwrap();
+            assert!(value.starts_with('A'), "{header:?}");
+        }
     }
 }
