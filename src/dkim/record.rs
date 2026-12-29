@@ -56,8 +56,9 @@ pub(crate) const R_FLAG_MATCH_DOMAIN: u64 = 0x20;
 pub(crate) const R_MULTIPLE_RECORDS: u64 = 0x80;
 pub(crate) const R_SVC_OTHER: u64 = 0x100;
 pub(crate) const R_HASH_OTHER: u64 = 0x200;
+pub(crate) const R_SVC_TLSRPT: u64 = 0x400;
 
-const R_SVC_ANY: u64 = R_SVC_ALL | R_SVC_EMAIL | R_SVC_OTHER;
+const R_SVC_ANY: u64 = R_SVC_ALL | R_SVC_EMAIL | R_SVC_TLSRPT | R_SVC_OTHER;
 const R_HASH_ANY: u64 = R_HASH_SHA1 | R_HASH_SHA256 | R_HASH_OTHER;
 
 pub(crate) const RR_DNS: u8 = 0x01;
@@ -73,6 +74,7 @@ pub(crate) const RR_EXPIRATION: u8 = 0x40;
 pub(crate) enum Service {
     All = R_SVC_ALL,
     Email = R_SVC_EMAIL,
+    TlsRpt = R_SVC_TLSRPT,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -119,7 +121,12 @@ impl DomainKey {
     }
 
     pub(crate) fn check_email_use(&self, algorithm: Algorithm) -> crate::Result<()> {
-        if self.f & R_SVC_ANY == R_SVC_OTHER {
+        self.check_use(Service::Email, algorithm)
+    }
+
+    pub(crate) fn check_use(&self, service: Service, algorithm: Algorithm) -> crate::Result<()> {
+        let accepted = R_SVC_ALL | R_SVC_EMAIL | u64::from(service);
+        if self.f & R_SVC_ANY != 0 && self.f & accepted == 0 {
             Err(Error::Dns(DnsError::InvalidRecordType))
         } else if self.f & R_HASH_ANY != 0
             && self.f & u64::from(HashAlgorithm::from(algorithm)) == 0

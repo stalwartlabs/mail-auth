@@ -11,7 +11,7 @@ use crate::SystemTime;
 use crate::dns::DnsCache;
 use crate::{
     AuthenticatedMessage, DkimOutput, DkimResult, Error, MessageAuthenticator, Parameters,
-    dkim::{DomainKey, VerifySignature},
+    dkim::{DomainKey, VerifySignature, record::Service},
     dns::cache::NoCache,
     sampling::is_within_pct,
 };
@@ -82,6 +82,32 @@ impl MessageAuthenticator {
     {
         self.verify_dkim_(
             params.into(),
+            Service::Email,
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+        )
+        .await
+    }
+
+    /// Verifies the `DKIM-Signature` headers of a message that carries an SMTP
+    /// TLS report (RFC 8460, Section 3).
+    ///
+    /// Works like [`verify_dkim`](Self::verify_dkim), but also accepts keys
+    /// that are limited to TLS reports (`s=tlsrpt`). Such keys are not valid
+    /// for other mail, so call this only for a message that the caller has
+    /// identified as a TLS report sent to an address that receives reports.
+    #[inline(always)]
+    pub async fn verify_dkim_tls_report<'x, C>(
+        &self,
+        params: impl Into<Parameters<'x, &'x AuthenticatedMessage<'x>, C>>,
+    ) -> Vec<DkimOutput<'x>>
+    where
+        C: DnsCache + 'x,
+    {
+        self.verify_dkim_(
+            params.into(),
+            Service::TlsRpt,
             SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs()),
@@ -92,6 +118,7 @@ impl MessageAuthenticator {
     pub(crate) async fn verify_dkim_<'x, C>(
         &self,
         params: Parameters<'x, &'x AuthenticatedMessage<'x>, C>,
+        service: Service,
         now: u64,
     ) -> Vec<DkimOutput<'x>>
     where
@@ -141,7 +168,7 @@ impl MessageAuthenticator {
                 .txt_lookup::<DomainKey>(signature.domain_key(), params.txt_cache())
                 .await
                 .and_then(|record| {
-                    record.check_email_use(signature.a)?;
+                    record.check_use(service.clone(), signature.a)?;
                     Ok(record)
                 }) {
                 Ok(record) => record,
@@ -546,7 +573,7 @@ pub(crate) mod test {
         AuthenticatedMessage, DkimResult, DnsError, Error, MessageAuthenticator,
         crypto::{CryptoError, Ed25519Key},
         dkim::DomainKey,
-        dkim::{DkimSigner, HashAlgorithm, Signature, verify::Verifier},
+        dkim::{DkimSigner, HashAlgorithm, Signature, record::Service, verify::Verifier},
         dns::cache::test::DummyCaches,
         headers::HeaderWriter,
         parse::TxtRecordParser,
@@ -639,18 +666,20 @@ pub(crate) mod test {
 
         let service = || DkimResult::PermError(Error::Dns(DnsError::InvalidRecordType));
         let hash = || DkimResult::PermError(Error::Crypto(CryptoError::IncompatibleAlgorithms));
-        for (tags, expected) in [
-            ("", DkimResult::Pass),
-            ("s=email;", DkimResult::Pass),
-            ("s=*;", DkimResult::Pass),
-            ("s=tlsrpt : Email;", DkimResult::Pass),
-            ("s=tlsrpt;", service()),
-            ("s=;", service()),
-            ("h=sha256;", DkimResult::Pass),
-            ("h=sha1:sha256;", DkimResult::Pass),
-            ("h=sha1;", hash()),
-            ("h=sha3;", hash()),
-            ("h=;", hash()),
+        for (tags, expected, tls_report) in [
+            ("", DkimResult::Pass, DkimResult::Pass),
+            ("s=email;", DkimResult::Pass, DkimResult::Pass),
+            ("s=*;", DkimResult::Pass, DkimResult::Pass),
+            ("s=tlsrpt : Email;", DkimResult::Pass, DkimResult::Pass),
+            ("s=tlsrpt;", service(), DkimResult::Pass),
+            ("s=;", service(), service()),
+            ("s=other;", service(), service()),
+            ("s=TLSRPT; h=sha1;", service(), hash()),
+            ("h=sha256;", DkimResult::Pass, DkimResult::Pass),
+            ("h=sha1:sha256;", DkimResult::Pass, DkimResult::Pass),
+            ("h=sha1;", hash(), hash()),
+            ("h=sha3;", hash(), hash()),
+            ("h=;", hash(), hash()),
         ] {
             let record = format!("v=DKIM1; k=ed25519; {tags} p={public_key}");
             let caches = DummyCaches::new().with_txt(
@@ -660,6 +689,10 @@ pub(crate) mod test {
             );
             let output = resolver.verify_dkim(caches.parameters(&message)).await;
             assert_eq!(output[0].result(), &expected, "{tags}");
+            let output = resolver
+                .verify_dkim_tls_report(caches.parameters(&message))
+                .await;
+            assert_eq!(output[0].result(), &tls_report, "{tags}");
         }
     }
 
@@ -692,7 +725,7 @@ pub(crate) mod test {
             );
 
             let dkim = resolver
-                .verify_dkim_(caches.parameters(&message), 1667843664)
+                .verify_dkim_(caches.parameters(&message), Service::Email, 1667843664)
                 .await;
 
             assert_eq!(dkim.last().unwrap().result(), &DkimResult::Pass);

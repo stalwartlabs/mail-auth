@@ -503,13 +503,12 @@ impl ItemParser for Flag {
 
 impl ItemParser for Service {
     fn parse(bytes: &[u8]) -> Option<Self> {
-        if bytes.eq(b"*") {
-            Service::All.into()
-        } else if bytes.eq_ignore_ascii_case(b"email") {
-            Service::Email.into()
-        } else {
-            None
-        }
+        hashify::map_ignore_case!(bytes, Service,
+            b"*" => Service::All,
+            b"email" => Service::Email,
+            b"tlsrpt" => Service::TlsRpt,
+        )
+        .cloned()
     }
 }
 

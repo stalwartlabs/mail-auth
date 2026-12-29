@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.17.7] - Unreleased
+
+### Added
+- DKIM: `MessageAuthenticator::verify_dkim_tls_report` verifies mailed SMTP TLS reports and also accepts keys with `s=tlsrpt`, which RFC 8460 Section 3 recommends for them. `verify_dkim` still refuses such keys.
+
 ## [0.17.6] - 2026-12-29
 
 ### Fixed

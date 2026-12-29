@@ -322,7 +322,7 @@ mod test {
         AuthenticatedMessage, AuthenticationResults, DkimResult, Error, MessageAuthenticator,
         arc::ArcSealer,
         crypto::{HashAlgorithm, RsaKey, Sha256},
-        dkim::{Canonicalization, DkimSigner, verify::test::new_cache},
+        dkim::{Canonicalization, DkimSigner, record::Service, verify::test::new_cache},
         headers::HeaderWriter,
     };
     use rustls_pki_types::{PrivateKeyDer, PrivatePkcs1KeyDer, pem::PemObject};
@@ -376,7 +376,7 @@ mod test {
 
                 let buffered = AuthenticatedMessage::parse(raw).unwrap();
                 let dkim = resolver
-                    .verify_dkim_(caches.parameters(&buffered), 1667843664)
+                    .verify_dkim_(caches.parameters(&buffered), Service::Email, 1667843664)
                     .await;
                 let arc = resolver.verify_arc(caches.parameters(&buffered)).await;
                 assert!(dkim.iter().any(|o| o.result() == &DkimResult::Pass));
@@ -397,7 +397,7 @@ mod test {
                     }
 
                     let s_dkim = resolver
-                        .verify_dkim_(caches.parameters(&message), 1667843664)
+                        .verify_dkim_(caches.parameters(&message), Service::Email, 1667843664)
                         .await;
                     assert_eq!(
                         s_dkim.iter().map(|o| o.result()).collect::<Vec<_>>(),
@@ -420,13 +420,17 @@ mod test {
                     let t_message = t_streamed.message();
                     assert_eq!(
                         resolver
-                            .verify_dkim_(caches.parameters(&t_message), 1667843664)
+                            .verify_dkim_(caches.parameters(&t_message), Service::Email, 1667843664)
                             .await
                             .iter()
                             .map(|o| o.result().clone())
                             .collect::<Vec<_>>(),
                         resolver
-                            .verify_dkim_(caches.parameters(&t_buffered), 1667843664)
+                            .verify_dkim_(
+                                caches.parameters(&t_buffered),
+                                Service::Email,
+                                1667843664
+                            )
                             .await
                             .iter()
                             .map(|o| o.result().clone())
