@@ -9,7 +9,8 @@
 
 use super::{
     Algorithm, CryptoError, ED25519_PUBLIC_KEY_LEN, HashContext, HashImpl, HashOutput, HeaderInput,
-    MLDSA44_MESSAGE_CAPACITY, Sha1, Sha256, Sha512, SigningKey, VerifyingKey, buffered_digest,
+    MIN_RSA_BITS, MLDSA44_MESSAGE_CAPACITY, Sha1, Sha256, Sha512, SigningKey, VerifyingKey,
+    buffered_digest,
     mldsa::{self, CONTEXT, SIGNATURE_LEN, Seed, library_error},
     rsa_private_key_heap_size,
 };
@@ -261,6 +262,9 @@ impl RsaPublicKey {
                 return Err(Error::Crypto(CryptoError::IncompatibleAlgorithms));
             }
         };
+        if self.public_key_bits() < MIN_RSA_BITS {
+            return Err(Error::Crypto(CryptoError::FailedVerification));
+        }
         self.inner
             .verify(padding, hash.as_ref(), signature)
             .map_err(|_| Error::Crypto(CryptoError::FailedVerification))
@@ -560,4 +564,41 @@ impl HashContext for sha2::Sha256 {
     fn complete(self) -> HashOutput {
         HashOutput::RustCryptoSha256(self.finalize())
     }
+}
+
+#[cfg(test)]
+mod test {
+    use super::RsaPublicKey;
+    use crate::{
+        Error,
+        crypto::{Algorithm, CryptoError},
+    };
+
+    fn decode(hex: &str) -> Vec<u8> {
+        let (pairs, _) = hex.as_bytes().as_chunks::<2>();
+        pairs
+            .iter()
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    // A key under 1024 bits keeps its size but verifies nothing, not even its own signature.
+    #[test]
+    fn short_rsa_key_is_refused() {
+        let key = RsaPublicKey::verifying_key_from_bytes(&decode(SHORT_KEY)).unwrap();
+        assert_eq!(key.public_key_bits(), 512);
+        for (signature, algorithm) in [
+            (SHORT_KEY_SHA256, Algorithm::RsaSha256),
+            (SHORT_KEY_SHA1, Algorithm::RsaSha1),
+        ] {
+            assert_eq!(
+                key.verify_bytes(b"message", &decode(signature), algorithm),
+                Err(Error::Crypto(CryptoError::FailedVerification))
+            );
+        }
+    }
+
+    const SHORT_KEY: &str = "3048024100cb2d2c8b6e54d74603b3344f51d85b9a21b9dfb24550706ccc8d5f7237d9b5f5c6fdc864dac2267a06f601ea8dc80216991b2cedda7e035240f85fafe45c503d0203010001";
+    const SHORT_KEY_SHA256: &str = "2976d1036cf66a73e392a789b8c88a5a74a3a88b92f82f069b33bb64e4b19d07c4675d8ad79847946f32066cfcdea4f410ac8059c4f97522458482c39b1e9c8d";
+    const SHORT_KEY_SHA1: &str = "475c6ac92f1d167d4614d542e554ddbe99a67c0b89e1ca242a88b3a7372176872337b38b4e09a65dd2f3af5b83a2ad4a1dfee3d6e5bb70b89735a48e42340465";
 }

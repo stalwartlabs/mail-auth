@@ -18,7 +18,7 @@ use crate::dns::DnsCache;
 use crate::{
     AuthenticatedMessage, Dkim2Result, DnsError, Error, Instant, MessageAuthenticator, Parameters,
     ResolverCache, TxtRecord,
-    crypto::{Algorithm, CryptoError},
+    crypto::{Algorithm, CryptoError, MIN_RSA_BITS},
     dkim::{DkimError, DomainKey},
     dkim2::{DomainPolicy, Flag, parse::is_domain},
     dkim2::{
@@ -40,7 +40,6 @@ pub(crate) mod outcome;
 const MAX_AGE: u64 = 14 * 86400;
 const MAX_FUTURE: u64 = 86400;
 const MAX_CHAIN_LENGTH: usize = 50;
-const MIN_RSA_BITS: usize = 1024;
 
 impl MessageAuthenticator {
     /// Verifies the DKIM2 signature chain of an RFC 5322 message: whether it

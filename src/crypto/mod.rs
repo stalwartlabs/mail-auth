@@ -500,6 +500,8 @@ pub enum Algorithm {
     MlDsa44,
 }
 
+pub(crate) const MIN_RSA_BITS: usize = 1024;
+
 pub(crate) const R_HASH_SHA1: u64 = 0x01;
 pub(crate) const R_HASH_SHA256: u64 = 0x02;
 pub(crate) const R_HASH_SHA512: u64 = 0x40;
